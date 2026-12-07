@@ -1,9 +1,11 @@
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   RecaptchaVerifier,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type ConfirmationResult,
@@ -49,9 +51,20 @@ export function formatFirebaseAuthError(err: unknown): string {
       return 'Phone SMS authentication requires Firebase project billing/test phone numbers configured in Firebase Console.';
     case 'auth/captcha-check-failed':
       return 'reCAPTCHA verification failed. Refresh or retry sending the OTP.';
+    case 'auth/network-request-failed':
+      return 'Network error contacting Firebase Authentication. Check your internet connection or ad-blocker.';
+    case 'auth/user-disabled':
+      return 'This Firebase user account has been disabled.';
     default:
       return message.replace(/^Firebase:\s*/i, '');
   }
+}
+
+function toFirebaseAuthError(err: unknown): Error & { code?: string } {
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code || '') : '';
+  const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
+  if (code) wrapped.code = code;
+  return wrapped;
 }
 
 export function normalizePhoneE164(raw: string): string {
@@ -104,7 +117,7 @@ export async function signInWithFirebaseEmail(email: string, password: string): 
     const cred = await signInWithEmailAndPassword(firebaseAuth, email.trim(), password);
     return cred.user;
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw toFirebaseAuthError(err);
   }
 }
 
@@ -120,7 +133,7 @@ export async function registerWithFirebaseEmail(payload: {
     }
     return cred.user;
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw toFirebaseAuthError(err);
   }
 }
 
@@ -129,7 +142,21 @@ export async function signInWithFirebaseGoogle(): Promise<FirebaseUser> {
     const cred = await signInWithPopup(firebaseAuth, googleAuthProvider);
     return cred.user;
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code || '') : '';
+    if (code === 'auth/popup-blocked') {
+      await signInWithRedirect(firebaseAuth, googleAuthProvider);
+      throw new Error('Redirecting to Google sign-in...');
+    }
+    throw toFirebaseAuthError(err);
+  }
+}
+
+export async function consumeFirebaseRedirectResult(): Promise<FirebaseUser | null> {
+  try {
+    const res = await getRedirectResult(firebaseAuth);
+    return res?.user ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -150,7 +177,7 @@ export async function startFirebasePhoneSignIn(
   try {
     return await signInWithPhoneNumber(firebaseAuth, e164, recaptchaVerifier);
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw toFirebaseAuthError(err);
   }
 }
 
@@ -166,7 +193,7 @@ export async function completeFirebasePhoneSignIn(
     const cred = await confirmationResult.confirm(cleanCode);
     return cred.user;
   } catch (err) {
-    throw new Error(formatFirebaseAuthError(err));
+    throw toFirebaseAuthError(err);
   }
 }
 

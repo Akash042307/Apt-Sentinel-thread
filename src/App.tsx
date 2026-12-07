@@ -7,9 +7,11 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import { clearApiTokens, safeFetchJson } from './lib/apiClient.ts';
+import { API_BASE_URL } from './lib/http.ts';
 import { firebaseAuth } from './lib/firebase.ts';
 import {
   completeFirebasePhoneSignIn,
+  consumeFirebaseRedirectResult,
   firebaseUserToSocUser,
   formatFirebaseAuthError,
   registerWithFirebaseEmail,
@@ -342,6 +344,7 @@ function SocWorkspace() {
   // Restore authenticated session via Firebase Auth (primary) or FastAPI JWT fallback
   useEffect(() => {
     let active = true;
+    void consumeFirebaseRedirectResult();
     const unsubscribe = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       if (!active) return;
       if (fbUser) {
@@ -712,6 +715,13 @@ function SocWorkspace() {
     setCurrentUser(user);
   };
 
+  const hasReachableBackend = () => {
+    if (API_BASE_URL) return true;
+    if (typeof window === 'undefined') return false;
+    const h = window.location.hostname;
+    return h === 'localhost' || h === '127.0.0.1';
+  };
+
   const handleLogin = async (credentials: { email: string; password: string }) => {
     setAuthLoading(true);
     setAuthError(null);
@@ -719,6 +729,10 @@ function SocWorkspace() {
       const fbUser = await signInWithFirebaseEmail(credentials.email, credentials.password);
       await finalizeFirebaseUser(fbUser);
     } catch (fbErr) {
+      if (!hasReachableBackend()) {
+        setAuthError(formatFirebaseAuthError(fbErr));
+        return;
+      }
       try {
         const res = await loginWithPassword(credentials.email, credentials.password);
         applyLocalAuthSession(res.user);
@@ -751,6 +765,10 @@ function SocWorkspace() {
       });
       await finalizeFirebaseUser(fbUser, payload.full_name);
     } catch (fbErr) {
+      if (!hasReachableBackend()) {
+        setAuthError(formatFirebaseAuthError(fbErr));
+        return;
+      }
       try {
         const res = await registerAccount(payload);
         applyLocalAuthSession(res.user);
