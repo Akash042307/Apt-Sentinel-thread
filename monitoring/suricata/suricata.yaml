@@ -1,0 +1,15 @@
+%YAML 1.1
+---
+# Minimal Suricata EVE JSON output configuration for APT Sentinel
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert:
+            tagged-packets: yes
+        - dns
+        - http
+        - tls
+        - flow

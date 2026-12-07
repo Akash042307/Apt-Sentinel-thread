@@ -1,0 +1,45 @@
+# Node & Frontend Build
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+backend/.dev_jwt_secret
+backend/.local_permission_agent_key
+*.pem
+*.key
+
+# Python & Testing
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local Databases, Runtime Data & Quarantine
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+ml/saved_model.json
+backend/quarantine/
+
+# Local IDE / Archives
+.aistudio/
+.aistudio.zip
+.vscode/
+.idea/

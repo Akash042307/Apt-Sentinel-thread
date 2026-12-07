@@ -1,0 +1,20 @@
+# Suricata IDS Separate Sensor Stack
+# Requires Linux host networking (network_mode: host) and NET_ADMIN/NET_RAW capabilities
+# to capture packets on the authorized physical/SPAN interface.
+
+services:
+  suricata:
+    image: jasonish/suricata:7.0
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    volumes:
+      - ./suricata.yaml:/etc/suricata/suricata.yaml:ro
+      - suricata_logs:/var/log/suricata
+    command: ["-i", "${MONITOR_INTERFACE:-eth0}"]
+    restart: unless-stopped
+
+volumes:
+  suricata_logs:

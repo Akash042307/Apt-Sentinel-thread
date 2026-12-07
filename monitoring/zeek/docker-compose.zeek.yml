@@ -1,0 +1,19 @@
+# Zeek Network Security Monitor Separate Sensor Stack
+# Requires Linux host networking (network_mode: host) and NET_ADMIN/NET_RAW capabilities.
+# Note: On Windows 11, run Zeek on a Linux/WSL2/SPAN sensor and stream logs or share volume.
+
+services:
+  zeek:
+    image: zeek/zeek:6.0
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./local.zeek:/usr/local/zeek/share/zeek/site/local.zeek:ro
+      - zeek_logs:/usr/local/zeek/logs
+    command: ["zeek", "-i", "${MONITOR_INTERFACE:-eth0}", "LogAscii::use_json=T"]
+    restart: unless-stopped
+
+volumes:
+  zeek_logs:

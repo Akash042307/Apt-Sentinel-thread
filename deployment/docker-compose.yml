@@ -1,0 +1,74 @@
+services:
+  apt-sentinel:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - PYTHON_DETECTION_URL=http://python-detection:8000
+      - OPENCTI_URL=${OPENCTI_URL:-}
+      - OPENCTI_TOKEN=${OPENCTI_TOKEN:-}
+      - WAZUH_API_URL=${WAZUH_API_URL:-}
+      - AGENT_INGEST_KEY=${AGENT_INGEST_KEY:-}
+    depends_on:
+      - elasticsearch
+      - python-detection
+    restart: unless-stopped
+
+  python-detection:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ../python_service:/app/python_service
+      - suricata_logs:/var/log/suricata:ro
+      - zeek_logs:/usr/local/zeek/logs:ro
+    command: >
+      sh -c "pip install --no-cache-dir -r python_service/requirements.txt &&
+             uvicorn python_service.main:app --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    restart: unless-stopped
+
+  suricata:
+    image: jasonish/suricata:7.0
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    volumes:
+      - suricata_logs:/var/log/suricata
+    command: ["-i", "${MONITOR_INTERFACE:-eth0}"]
+    restart: unless-stopped
+
+  zeek:
+    image: zeek/zeek:6.0
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - zeek_logs:/usr/local/zeek/logs
+    command: ["zeek", "-i", "${MONITOR_INTERFACE:-eth0}", "LogAscii::use_json=T"]
+    restart: unless-stopped
+
+volumes:
+  esdata:
+  suricata_logs:
+  zeek_logs:

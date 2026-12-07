@@ -1,0 +1,16 @@
+{
+  "name": "apt-sentinel/php-admin-portal",
+  "description": "APT Sentinel PHP 8.3+ Admin Management Portal sharing PostgreSQL via PDO_PGSQL",
+  "type": "project",
+  "require": {
+    "php": ">=8.3",
+    "ext-pdo": "*",
+    "ext-pdo_pgsql": "*",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "AptSentinel\\": "src/"
+    }
+  }
+}

@@ -1,0 +1,470 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (APT Sentinel SOC Platform)
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, == request.auth.uid, size <= 128)
+    //   - email: string (optional, email or synthetic phone placeholder, size <= 255)
+    //   - phoneNumber: string (optional, E.164 format, size <= 32)
+    //   - displayName: string (required, size 1..120)
+    //   - photoURL: string (optional, http/https URL, size <= 512)
+    //   - authProvider: string (required, size 1..64)
+    //   - role: string (required, enum, cannot self-escalate)
+    //   - department: string (optional, size <= 100)
+    //   - orgId: string (required, immutable, == 'apt-sentinel')
+    //   - createdAt: timestamp (required, immutable)
+    //   - updatedAt: timestamp (required)
+    //
+    // Collection: analyst_directory
+    // Document ID: {userId} (Firebase Auth UID, non-PII SOC roster)
+    // Fields:
+    //   - uid: string (required, immutable, size <= 128)
+    //   - displayName: string (required, size 1..120)
+    //   - role: string (required, enum)
+    //   - department: string (optional, size <= 100)
+    //   - orgId: string (required, immutable, == 'apt-sentinel')
+    //   - updatedAt: timestamp (required)
+    //
+    // Collection: endpoints
+    // Document ID: {endpointId}
+    // Fields:
+    //   - id, hostname, ipAddress, os, status, healthScore, orgId, createdBy, createdAt, updatedAt, ...
+    //
+    // Collection: security_events
+    // Document ID: {eventId}
+    // Fields:
+    //   - id, endpointId, hostname, source, category, severity, action, summary, isDemo, orgId, createdBy, createdAt, ...
+    //
+    // Collection: detections
+    // Document ID: {detectionId}
+    // Fields:
+    //   - id, eventId, endpointId, hostname, engine, ruleId, threatCategory, severity, riskScore, summary, isDemo, orgId, createdBy, createdAt, ...
+    //
+    // Collection: apt_investigations
+    // Document ID: {investigationId}
+    // Fields:
+    //   - id, title, classification, confidence, evidenceSummary, stages, relatedIps, mitreTechniques, isDemo, orgId, createdBy, createdAt, ...
+    //
+    // Collection: incidents (plus subcollection /notes/{noteId})
+    // Document ID: {incidentId}
+    // Fields:
+    //   - id, title, description, severity, status, endpointId, sourceIp, mitreTechniqueId, assignedToUid, assignedToName, containmentAction, approvedBy, isDemo, orgId, createdBy, createdAt, updatedAt
+    //
+    // Collection: threat_iocs
+    // Document ID: {iocId}
+    // Fields:
+    //   - id, indicatorType, indicatorValue, reputation, confidence, threatContext, source, tags, orgId, createdBy, createdAt, updatedAt
+    //
+    // Collection: audit_logs
+    // Document ID: {logId}
+    // Fields:
+    //   - id, actorUid, actorName, actorRole, action, targetType, targetId, details, orgId, createdAtIso, createdAt
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function validOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || data[field] == null || validString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 255 &&
+        email.matches("^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 512 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidRole(role) {
+      return role in [
+        'Super Administrator',
+        'Security Administrator',
+        'Security Analyst',
+        'Read-Only Viewer',
+        'CEO',
+        'IT Manager',
+        'Analyst',
+        'Viewer'
+      ];
+    }
+
+    function isNonPrivilegedRole(role) {
+      return role in ['Security Analyst', 'Analyst', 'Read-Only Viewer', 'Viewer'];
+    }
+
+    function directoryDocExists() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/analyst_directory/$(request.auth.uid));
+    }
+
+    function callerDirectoryRole() {
+      return get(/databases/$(database)/documents/analyst_directory/$(request.auth.uid)).data.role;
+    }
+
+    function isSocAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.admin == true ||
+        (directoryDocExists() && callerDirectoryRole() in [
+          'Super Administrator',
+          'CEO',
+          'Security Administrator',
+          'IT Manager'
+        ])
+      );
+    }
+
+    function isSocOperator() {
+      return isAuthenticated() && (
+        isSocAdmin() ||
+        !directoryDocExists() ||
+        callerDirectoryRole() in ['Security Analyst', 'Analyst']
+      );
+    }
+
+    function isValidStringList(val, maxItems, maxItemLen) {
+      return val is list &&
+        val.size() <= maxItems &&
+        (val.size() == 0 || (val[0] is string && val[0].size() <= maxItemLen));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUserDoc(data) {
+      return hasRequiredFields(['uid', 'displayName', 'authProvider', 'role', 'orgId', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields([
+          'uid', 'email', 'phoneNumber', 'displayName', 'photoURL',
+          'authProvider', 'role', 'department', 'orgId', 'createdAt', 'updatedAt'
+        ]) &&
+        validString(data.uid, 1, 128) &&
+        validString(data.displayName, 1, 120) &&
+        validString(data.authProvider, 1, 64) &&
+        isValidRole(data.role) &&
+        data.orgId == 'apt-sentinel' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!( 'email' in data ) || data.email == null || data.email == '' || isValidEmail(data.email)) &&
+        (!( 'phoneNumber' in data ) || data.phoneNumber == null || validString(data.phoneNumber, 4, 32)) &&
+        (!( 'photoURL' in data ) || data.photoURL == null || data.photoURL == '' || isValidUrl(data.photoURL)) &&
+        validOptionalString(data, 'department', 0, 100);
+    }
+
+    function isValidDirectoryEntry(data) {
+      return hasRequiredFields(['uid', 'displayName', 'role', 'orgId', 'updatedAt']) &&
+        hasOnlyAllowedFields(['uid', 'displayName', 'role', 'department', 'orgId', 'updatedAt']) &&
+        validString(data.uid, 1, 128) &&
+        validString(data.displayName, 1, 120) &&
+        isValidRole(data.role) &&
+        data.orgId == 'apt-sentinel' &&
+        data.updatedAt is timestamp &&
+        validOptionalString(data, 'department', 0, 100);
+    }
+
+    function isValidEndpoint(data) {
+      return hasRequiredFields(['id', 'hostname', 'ipAddress', 'os', 'status', 'healthScore', 'orgId', 'createdBy', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'endpointId', 'hostname', 'ipAddress', 'ipAddresses', 'macAddress',
+          'hostUsername', 'os', 'osVersion', 'architecture', 'agentVersion', 'wazuhAgentId',
+          'status', 'heartbeatState', 'healthScore', 'riskScore', 'cpuUsage', 'memUsage',
+          'diskUsage', 'lastHeartbeat', 'eventCount', 'detectionCount', 'alertCount',
+          'incidentCount', 'tags', 'orgId', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.hostname, 1, 255) &&
+        validString(data.ipAddress, 1, 64) &&
+        data.os in ['Linux', 'Windows', 'macOS'] &&
+        data.status in ['active', 'stale', 'offline', 'isolated', 'warning', 'disabled'] &&
+        data.healthScore is number && data.healthScore >= 0 && data.healthScore <= 100 &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        validOptionalString(data, 'osVersion', 0, 255) &&
+        validOptionalString(data, 'agentVersion', 0, 64) &&
+        (!( 'tags' in data ) || isValidStringList(data.tags, 20, 48));
+    }
+
+    function isValidSecurityEvent(data) {
+      return hasRequiredFields(['id', 'endpointId', 'hostname', 'source', 'category', 'severity', 'action', 'summary', 'isDemo', 'orgId', 'createdBy', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'endpointId', 'hostname', 'source', 'category', 'severity', 'action', 'summary',
+          'sourceIp', 'destIp', 'sourcePort', 'destPort', 'protocol', 'connectionState',
+          'username', 'processName', 'processId', 'parentProcessId', 'executablePath',
+          'commandLine', 'filePath', 'mitreTactic', 'mitreTechniqueId', 'mitreTechniqueName',
+          'riskScore', 'isDemo', 'isTest', 'orgId', 'createdBy', 'createdAt', 'createdAtIso'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.endpointId, 1, 128) &&
+        validString(data.hostname, 1, 255) &&
+        data.source in ['Python-Engine', 'Endpoint', 'Wazuh', 'Suricata', 'Zeek', 'Auth', 'Demo'] &&
+        data.category in ['authentication', 'process', 'network', 'dns', 'file_integrity'] &&
+        data.severity in ['critical', 'high', 'medium', 'low', 'info'] &&
+        validString(data.action, 1, 255) &&
+        validString(data.summary, 1, 2000) &&
+        data.isDemo is bool &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidDetection(data) {
+      return hasRequiredFields(['id', 'endpointId', 'hostname', 'engine', 'ruleId', 'threatCategory', 'severity', 'riskScore', 'summary', 'isDemo', 'orgId', 'createdBy', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'eventId', 'endpointId', 'hostname', 'engine', 'ruleId', 'threatCategory',
+          'severity', 'riskScore', 'confidence', 'mitreTactic', 'mitreTechniqueId',
+          'mitreTechniqueName', 'summary', 'explanation', 'isDemo', 'orgId', 'createdBy',
+          'createdAt', 'createdAtIso'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.endpointId, 1, 128) &&
+        validString(data.hostname, 1, 255) &&
+        data.engine in ['ML_ISOLATION_FOREST', 'ML_RANDOM_FOREST', 'RULE_BASED', 'CORRELATION'] &&
+        validString(data.ruleId, 1, 128) &&
+        validString(data.threatCategory, 1, 128) &&
+        data.severity in ['critical', 'high', 'medium', 'low'] &&
+        data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100 &&
+        validString(data.summary, 1, 2000) &&
+        validOptionalString(data, 'explanation', 0, 2000) &&
+        data.isDemo is bool &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidInvestigation(data) {
+      return hasRequiredFields(['id', 'title', 'classification', 'confidence', 'evidenceSummary', 'isDemo', 'orgId', 'createdBy', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'title', 'classification', 'confidence', 'stages', 'affectedEndpoints',
+          'suspiciousAccounts', 'relatedIps', 'mitreTechniques', 'evidenceSummary',
+          'steps', 'firstSuspiciousAt', 'isDemo', 'orgId', 'createdBy', 'createdAt'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.title, 1, 255) &&
+        validString(data.classification, 1, 128) &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+        validString(data.evidenceSummary, 1, 4000) &&
+        data.isDemo is bool &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidIncident(data) {
+      return hasRequiredFields(['id', 'title', 'description', 'severity', 'status', 'isDemo', 'orgId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'title', 'description', 'severity', 'status', 'endpointId', 'sourceIp',
+          'mitreTechniqueId', 'assignedToUid', 'assignedToName', 'containmentAction',
+          'approvalRequired', 'approvedBy', 'isDemo', 'orgId', 'createdBy',
+          'createdAt', 'createdAtIso', 'updatedAt'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.title, 1, 255) &&
+        validString(data.description, 1, 4000) &&
+        data.severity in ['critical', 'high', 'medium', 'low'] &&
+        data.status in ['New', 'Investigating', 'Contained', 'Resolved', 'False Positive'] &&
+        data.isDemo is bool &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIncidentNote(data) {
+      return hasRequiredFields(['id', 'authorUid', 'authorName', 'noteType', 'content', 'createdAt', 'createdAtIso']) &&
+        hasOnlyAllowedFields(['id', 'authorUid', 'authorName', 'noteType', 'content', 'createdAt', 'createdAtIso']) &&
+        validString(data.id, 1, 128) &&
+        data.authorUid == request.auth.uid &&
+        validString(data.authorName, 1, 120) &&
+        validString(data.noteType, 1, 64) &&
+        validString(data.content, 1, 4000) &&
+        data.createdAt is timestamp &&
+        validString(data.createdAtIso, 1, 64);
+    }
+
+    function isValidThreatIoc(data) {
+      return hasRequiredFields(['id', 'indicatorType', 'indicatorValue', 'reputation', 'confidence', 'orgId', 'createdBy', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id', 'indicatorType', 'indicatorValue', 'reputation', 'confidence',
+          'threatContext', 'source', 'tags', 'orgId', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        validString(data.id, 1, 128) &&
+        validString(data.indicatorType, 1, 64) &&
+        validString(data.indicatorValue, 1, 512) &&
+        validString(data.reputation, 1, 64) &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+        validOptionalString(data, 'threatContext', 0, 2000) &&
+        validOptionalString(data, 'source', 0, 128) &&
+        data.orgId == 'apt-sentinel' &&
+        validString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return hasRequiredFields(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'orgId', 'createdAt', 'createdAtIso']) &&
+        hasOnlyAllowedFields(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'orgId', 'createdAt', 'createdAtIso']) &&
+        validString(data.id, 1, 128) &&
+        data.actorUid == request.auth.uid &&
+        validString(data.actorName, 1, 120) &&
+        validString(data.actorRole, 1, 64) &&
+        validString(data.action, 1, 128) &&
+        validString(data.targetType, 1, 64) &&
+        validString(data.targetId, 1, 128) &&
+        validString(data.details, 0, 2000) &&
+        data.orgId == 'apt-sentinel' &&
+        data.createdAt is timestamp &&
+        validString(data.createdAtIso, 1, 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Private PII user profile: owner-only read; non-privileged default role on self-create; no role self-escalation
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isAuthenticated() &&
+        isValidUserDoc(request.resource.data) &&
+        request.resource.data.uid == request.auth.uid &&
+        ((isOwner(userId) && isNonPrivilegedRole(request.resource.data.role)) || isSocAdmin());
+      allow update: if isAuthenticated() &&
+        isValidUserDoc(request.resource.data) &&
+        areImmutableFieldsUnchanged(['uid', 'orgId', 'createdAt']) &&
+        ((isOwner(userId) && request.resource.data.role == resource.data.role) || isSocAdmin());
+      allow delete: if isSocAdmin();
+    }
+
+    // Non-PII SOC analyst roster (displayName, role, department only)
+    match /analyst_directory/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidDirectoryEntry(request.resource.data) &&
+        request.resource.data.uid == userId &&
+        ((isOwner(userId) && isNonPrivilegedRole(request.resource.data.role)) || isSocAdmin());
+      allow update: if isAuthenticated() &&
+        isValidDirectoryEntry(request.resource.data) &&
+        areImmutableFieldsUnchanged(['uid', 'orgId']) &&
+        ((isOwner(userId) && request.resource.data.role == resource.data.role) || isSocAdmin());
+      allow delete: if isSocAdmin();
+    }
+
+    match /endpoints/{endpointId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidEndpoint(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSocOperator() &&
+        isValidEndpoint(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'orgId', 'createdBy', 'createdAt']);
+      allow delete: if isSocAdmin();
+    }
+
+    match /security_events/{eventId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidSecurityEvent(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSocAdmin();
+    }
+
+    match /detections/{detectionId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidDetection(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSocAdmin();
+    }
+
+    match /apt_investigations/{investigationId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidInvestigation(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSocOperator() &&
+        isValidInvestigation(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'orgId', 'createdBy', 'createdAt']);
+      allow delete: if isSocAdmin();
+    }
+
+    match /incidents/{incidentId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidIncident(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSocOperator() &&
+        isValidIncident(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'orgId', 'createdBy', 'createdAt']);
+      allow delete: if isSocAdmin();
+
+      match /notes/{noteId} {
+        allow read: if isAuthenticated();
+        allow create: if isSocOperator() &&
+          exists(/databases/$(database)/documents/incidents/$(incidentId)) &&
+          isValidIncidentNote(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    match /threat_iocs/{iocId} {
+      allow read: if isAuthenticated();
+      allow create: if isSocOperator() &&
+        isValidThreatIoc(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSocOperator() &&
+        isValidThreatIoc(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'orgId', 'createdBy', 'createdAt']);
+      allow delete: if isSocAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

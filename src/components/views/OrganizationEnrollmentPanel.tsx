@@ -1,0 +1,704 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Building2,
+  Check,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  Lock,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  ShieldOff,
+  Sliders,
+  XCircle,
+} from 'lucide-react';
+import { safeFetchJson } from '../../lib/apiClient.ts';
+import type { UserRole } from '../../types/soc.ts';
+
+interface EnrollmentRequestItem {
+  enrollmentUid: string;
+  inviteCode?: string | null;
+  hostname: string;
+  ipAddress: string;
+  osName: string;
+  osVersion?: string | null;
+  username?: string | null;
+  department: string;
+  userConsented: boolean;
+  approvedEndpointUid?: string | null;
+  status: string;
+  expiresAt: string;
+  createdAt?: string | null;
+}
+
+interface OrgFleetSummary {
+  totalDevices: number;
+  onlineDevices: number;
+  suspiciousDevices: number;
+  cleanDevices: number;
+  pendingApprovals: number;
+}
+
+interface OrgDeviceRow {
+  endpointId: string;
+  deviceName?: string;
+  hostname: string;
+  department: string;
+  ipAddress: string;
+  osName?: string;
+  osVersion: string;
+  agentVersion?: string;
+  enrolledAt?: string | null;
+  lastSeenAt?: string | null;
+  consentStatus?: string;
+  monitoringPermissions?: Record<string, boolean>;
+  isAuthorized?: boolean;
+  heartbeatState: string;
+  lastHeartbeatSecondsAgo?: number | null;
+  cpuUsage: number;
+  memUsage: number;
+  riskScore: number;
+  openAlertsCount: number;
+  criticalHighCount: number;
+  detectionCount: number;
+  threatStatus: 'CRITICAL_COMPROMISE' | 'SUSPICIOUS_ACTIVITY' | 'WARNING' | 'CLEAN' | string;
+  suspiciousReasons: string[];
+  lastScanStatus: string;
+}
+
+const PERMISSION_LABELS: Array<{ key: string; label: string }> = [
+  { key: 'system_health', label: 'System Health' },
+  { key: 'process_metadata', label: 'Process Metadata' },
+  { key: 'auth_events', label: 'Auth Events' },
+  { key: 'network_metadata', label: 'Network Metadata' },
+  { key: 'file_integrity', label: 'File Integrity' },
+  { key: 'usb_events', label: 'USB Events' },
+];
+
+export function OrganizationEnrollmentPanel({
+  userRole,
+  onSelectEndpoint,
+  onRefreshFleet,
+}: {
+  userRole: UserRole;
+  onSelectEndpoint: (endpointId: string) => void;
+  onRefreshFleet?: () => void;
+}) {
+  const isAdmin = userRole === 'Super Administrator' || userRole === 'Security Administrator';
+  const canOperate = userRole !== 'Read-Only Viewer';
+
+  const [summary, setSummary] = useState<OrgFleetSummary | null>(null);
+  const [devices, setDevices] = useState<OrgDeviceRow[]>([]);
+  const [enrollments, setEnrollments] = useState<EnrollmentRequestItem[]>([]);
+  const [inviteHost, setInviteHost] = useState('');
+  const [inviteIp, setInviteIp] = useState('');
+  const [inviteDept, setInviteDept] = useState('Engineering');
+  const [invitePlatform, setInvitePlatform] = useState<'Auto' | 'Windows' | 'Linux'>('Auto');
+  const [inviteTtl, setInviteTtl] = useState<number>(30);
+  const [invitePerms, setInvitePerms] = useState<Record<string, boolean>>({
+    system_health: true,
+    process_metadata: true,
+    auth_events: true,
+    network_metadata: true,
+    file_integrity: true,
+    usb_events: true,
+  });
+  const [showAddDeviceForm, setShowAddDeviceForm] = useState(true);
+  const [issuedCmd, setIssuedCmd] = useState<string | null>(null);
+  const [issuedLinuxCmd, setIssuedLinuxCmd] = useState<string | null>(null);
+  const [issuedCompany, setIssuedCompany] = useState<string | null>(null);
+  const [issuedExpiresAt, setIssuedExpiresAt] = useState<string | null>(null);
+  const [issuedCode, setIssuedCode] = useState<string | null>(null);
+  const [editingPermsDevice, setEditingPermsDevice] = useState<OrgDeviceRow | null>(null);
+  const [draftPerms, setDraftPerms] = useState<Record<string, boolean>>({});
+  const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadOrgData = useCallback(async () => {
+    try {
+      const [sumRes, enrRes] = await Promise.all([
+        safeFetchJson<{ summary: OrgFleetSummary; devices: OrgDeviceRow[] }>('/api/endpoints/organization/summary'),
+        safeFetchJson<{ enrollments: EnrollmentRequestItem[] }>('/api/endpoints/enrollment-requests'),
+      ]);
+      setSummary(sumRes.summary);
+      setDevices(sumRes.devices || []);
+      setEnrollments(enrRes.enrollments || []);
+    } catch {
+      // handled cleanly
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOrgData();
+  }, [loadOrgData]);
+
+  const handleIssueInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await safeFetchJson<{
+        invite: EnrollmentRequestItem;
+        company?: { companyName: string; tenantUid: string };
+        agentCommand: string;
+        linuxAgentCommand?: string;
+      }>('/api/endpoints/pre-register/invite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hostname: inviteHost.trim() || 'WORKSTATION-PC',
+          target_ip: inviteIp.trim() || null,
+          department: inviteDept.trim() || 'General',
+          os_platform: invitePlatform,
+          ttl_minutes: inviteTtl,
+          monitoring_permissions: invitePerms,
+        }),
+      });
+      const originHost = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
+      const cmd = `python backend/agent/windows_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
+      const linuxCmd = `python3 backend/agent/linux_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
+      setIssuedCode(res.invite.inviteCode || null);
+      setIssuedCmd(cmd);
+      setIssuedLinuxCmd(linuxCmd);
+      setIssuedCompany(res.company ? `${res.company.companyName} (${res.company.tenantUid})` : null);
+      setIssuedExpiresAt(res.invite.expiresAt || null);
+      setNotice(`Issued short-lived one-time invite ${res.invite.inviteCode}. Device user must verify company identity & accept consent before Admin approval.`);
+      setInviteHost('');
+      setInviteIp('');
+      await loadOrgData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create organization invite.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApproveEnrollment = async (enr: EnrollmentRequestItem) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await safeFetchJson<{ endpointId: string }>(
+        `/api/endpoints/enrollment-requests/${encodeURIComponent(enr.enrollmentUid)}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ department: enr.department }),
+        },
+      );
+      setNotice(`Approved & registered ${enr.hostname} (${enr.ipAddress}) as ${res.endpointId}.`);
+      await loadOrgData();
+      onRefreshFleet?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Approval failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRejectEnrollment = async (enr: EnrollmentRequestItem) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await safeFetchJson(
+        `/api/endpoints/enrollment-requests/${encodeURIComponent(enr.enrollmentUid)}/reject`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'Denied by Organization Security Administrator' }),
+        },
+      );
+      setNotice(`Rejected enrollment request for ${enr.hostname}.`);
+      await loadOrgData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Rejection failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequestDeviceScan = async (dev: OrgDeviceRow) => {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await safeFetchJson<{ permissionRequest: { requestUid: string; targetHostname: string; targetIp: string } }>(
+        `/api/endpoints/${encodeURIComponent(dev.endpointId)}/request-scan-permission`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requested_scope: ['C:\\Users\\Public'], ttl_seconds: 300 }),
+        },
+      );
+      setNotice(
+        `Scan permission request (${res.permissionRequest.requestUid}) sent to ${dev.hostname} (${dev.ipAddress}). User must click Allow on popup before scan executes.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send scan permission request.');
+    }
+  };
+
+  const handleRevokeDevice = async (dev: OrgDeviceRow) => {
+    if (!isAdmin) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await safeFetchJson('/api/endpoints/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint_id: dev.endpointId,
+          reason: 'Revoked and disconnected by Security Administrator',
+        }),
+      });
+      setNotice(`Revoked access and disconnected device ${dev.hostname} (${dev.endpointId}).`);
+      await loadOrgData();
+      onRefreshFleet?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to revoke device.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSavePermissions = async () => {
+    if (!editingPermsDevice || !isAdmin) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await safeFetchJson(`/api/endpoints/${encodeURIComponent(editingPermsDevice.endpointId)}/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          monitoring_permissions: draftPerms,
+          reason: 'Updated monitoring permissions via central dashboard',
+        }),
+      });
+      setNotice(`Updated monitoring permissions for ${editingPermsDevice.hostname}.`);
+      setEditingPermsDevice(null);
+      await loadOrgData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update permissions.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingApprovals = enrollments.filter((e) => e.status === 'PENDING_ADMIN_APPROVAL');
+
+  const threatBadge = (st: string) => {
+    if (st === 'CRITICAL_COMPROMISE') return 'bg-[#FF5252]/20 text-[#FF8A8A] border-[#FF5252]/50 font-bold';
+    if (st === 'SUSPICIOUS_ACTIVITY') return 'bg-[#FB923C]/20 text-[#FDBA74] border-[#FB923C]/50 font-semibold';
+    if (st === 'WARNING') return 'bg-[#FACC15]/15 text-[#FDE047] border-[#FACC15]/40';
+    return 'bg-[#04BF55]/15 text-[#12DB69] border-[#04BF55]/40';
+  };
+
+  return (
+    <div className="p-5 rounded-md bg-[#09180F] border border-[#04BF55]/35 space-y-5">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-[#FFFFFF] flex items-center gap-2">
+            <Building2 className="w-4 h-4 text-[#04BF55]" />
+            Organization Multi-PC Pre-Registration Permission &amp; Suspicious Activity Center
+          </h2>
+          <p className="text-xs text-[#8EB89C] mt-0.5">
+            Step 1: PC/Laptop owner grants consent → Step 2: Admin approves registration → Step 3: Permission-gated scan → Step 4: View device-wise suspicious activity.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAddDeviceForm((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF] cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add New Device
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadOrgData()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono bg-[#0D2215] border border-[#04BF55]/35 text-[#12DB69] hover:border-[#12DB69] w-fit cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh Organization Fleet
+          </button>
+        </div>
+      </div>
+
+      {/* Organization Summary Strip */}
+      {summary && (
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+          <div className="p-3 rounded bg-[#0D2215] border border-[#04BF55]/20">
+            <div className="text-[#8EB89C]">Registered Devices</div>
+            <div className="text-xl font-bold font-mono text-[#FFFFFF] mt-0.5">{summary.totalDevices}</div>
+          </div>
+          <div className="p-3 rounded bg-[#0D2215] border border-[#04BF55]/20">
+            <div className="text-[#8EB89C]">Online Now</div>
+            <div className="text-xl font-bold font-mono text-[#12DB69] mt-0.5">{summary.onlineDevices}</div>
+          </div>
+          <div className="p-3 rounded bg-[#0D2215] border border-[#FF5252]/30">
+            <div className="text-[#8EB89C]">Devices With Suspicious Activity</div>
+            <div className="text-xl font-bold font-mono text-[#FF8A8A] mt-0.5">{summary.suspiciousDevices}</div>
+          </div>
+          <div className="p-3 rounded bg-[#0D2215] border border-[#04BF55]/20">
+            <div className="text-[#8EB89C]">Clean / Healthy</div>
+            <div className="text-xl font-bold font-mono text-[#12DB69] mt-0.5">{summary.cleanDevices}</div>
+          </div>
+          <div className="p-3 rounded bg-[#0D2215] border border-[#FACC15]/30">
+            <div className="text-[#8EB89C]">Pending Admin Approvals</div>
+            <div className="text-xl font-bold font-mono text-[#FDE047] mt-0.5">{summary.pendingApprovals}</div>
+          </div>
+        </div>
+      )}
+
+      {notice && <div className="p-3 rounded bg-[#04BF55]/15 border border-[#04BF55]/40 text-xs font-mono text-[#12DB69]">{notice}</div>}
+      {error && <div className="p-3 rounded bg-[#FF5252]/15 border border-[#FF5252]/40 text-xs font-mono text-[#FF8A8A]">{error}</div>}
+
+      {/* Pre-Registration Invite + Pending Approval Queue */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        {showAddDeviceForm && (
+          <form onSubmit={handleIssueInvite} className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-3">
+            <div className="font-semibold text-[#FFFFFF] flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#04BF55]" />
+              Step 1: Issue Short-Lived One-Time Enrollment Invite (Windows 10/11 &amp; Linux)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="text"
+                value={inviteHost}
+                onChange={(e) => setInviteHost(e.target.value)}
+                placeholder="Device Name (e.g. FIN-PC-02)"
+                className="px-2.5 py-1.5 font-mono bg-[#09180F] border border-[#04BF55]/30 rounded text-[#FFFFFF]"
+              />
+              <input
+                type="text"
+                value={inviteIp}
+                onChange={(e) => setInviteIp(e.target.value)}
+                placeholder="Optional IP (192.168.1.x)"
+                className="px-2.5 py-1.5 font-mono bg-[#09180F] border border-[#04BF55]/30 rounded text-[#FFFFFF]"
+              />
+              <input
+                type="text"
+                value={inviteDept}
+                onChange={(e) => setInviteDept(e.target.value)}
+                placeholder="Department"
+                className="px-2.5 py-1.5 font-mono bg-[#09180F] border border-[#04BF55]/30 rounded text-[#FFFFFF]"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select
+                value={invitePlatform}
+                onChange={(e) => setInvitePlatform(e.target.value as 'Auto' | 'Windows' | 'Linux')}
+                className="px-2.5 py-1.5 font-mono bg-[#09180F] border border-[#04BF55]/30 rounded text-[#FFFFFF]"
+              >
+                <option value="Auto">Platform: Auto (Windows 10/11 or Linux)</option>
+                <option value="Windows">Windows 10 / Windows 11</option>
+                <option value="Linux">Linux (Ubuntu / Debian / RHEL)</option>
+              </select>
+              <select
+                value={inviteTtl}
+                onChange={(e) => setInviteTtl(Number(e.target.value))}
+                className="px-2.5 py-1.5 font-mono bg-[#09180F] border border-[#04BF55]/30 rounded text-[#FFFFFF]"
+              >
+                <option value={15}>Invite Expiry: 15 minutes</option>
+                <option value={30}>Invite Expiry: 30 minutes</option>
+                <option value={60}>Invite Expiry: 60 minutes</option>
+                <option value={180}>Invite Expiry: 3 hours</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <div className="text-[11px] font-mono text-[#8EB89C]">Monitoring Permissions Requested on Consent Screen:</div>
+              <div className="flex flex-wrap gap-2">
+                {PERMISSION_LABELS.map((p) => (
+                  <label key={p.key} className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#09180F] border border-[#04BF55]/20 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(invitePerms[p.key])}
+                      onChange={(e) => setInvitePerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                      className="accent-[#04BF55]"
+                    />
+                    <span className="text-[#EBF5EE]">{p.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={!canOperate || busy}
+              className="px-3.5 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] font-semibold cursor-pointer"
+            >
+              Generate One-Time Invite &amp; Consent Command
+            </button>
+
+            {issuedCmd && issuedCode && (
+              <div className="p-2.5 rounded bg-[#06110A] border border-[#04BF55]/30 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[#12DB69] font-mono">
+                  <span>Invite Code: {issuedCode}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(issuedPlatformCommand(invitePlatform, issuedCmd, issuedLinuxCmd));
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 hover:text-[#FFFFFF] cursor-pointer"
+                  >
+                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                {issuedCompany && (
+                  <div className="text-[11px] font-mono text-[#38BDF8]">
+                    Company Identity: {issuedCompany} {issuedExpiresAt ? `· Expires: ${new Date(issuedExpiresAt).toLocaleString()}` : ''}
+                  </div>
+                )}
+                <div className="text-[10px] font-mono text-[#8EB89C]">Windows 10/11 Command:</div>
+                <pre className="text-[11px] font-mono text-[#EBF5EE] overflow-x-auto whitespace-pre-wrap">{issuedCmd}</pre>
+                {issuedLinuxCmd && (
+                  <>
+                    <div className="text-[10px] font-mono text-[#8EB89C]">Linux Command:</div>
+                    <pre className="text-[11px] font-mono text-[#EBF5EE] overflow-x-auto whitespace-pre-wrap">{issuedLinuxCmd}</pre>
+                  </>
+                )}
+              </div>
+            )}
+          </form>
+        )}
+
+        {/* Step 2: Admin Approval Queue */}
+        <div className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-2.5">
+          <div className="font-semibold text-[#FFFFFF] flex items-center justify-between">
+            <span className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[#FACC15]" />
+              Step 2: Pending Pre-Registration Approvals ({pendingApprovals.length})
+            </span>
+          </div>
+          {pendingApprovals.length === 0 ? (
+            <div className="text-[#8EB89C] font-mono py-4">
+              No devices awaiting admin approval. Run <code className="text-[#12DB69]">--request-enrollment</code> or an invite command on any company PC to request registration after local consent.
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-52 overflow-y-auto">
+              {pendingApprovals.map((enr) => (
+                <div key={enr.enrollmentUid} className="p-2.5 rounded bg-[#09180F] border border-[#FACC15]/35 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-mono font-bold text-[#FFFFFF]">
+                      {enr.hostname} ({enr.ipAddress}) · <span className="text-[#12DB69]">{enr.department}</span>
+                    </div>
+                    <div className="text-[#8EB89C] font-mono">
+                      OS: {enr.osVersion || enr.osName} · User: {enr.username || 'N/A'} · Local Consent:{' '}
+                      <span className="text-[#12DB69] font-bold">{enr.userConsented ? 'GRANTED' : 'NO'}</span>
+                    </div>
+                  </div>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApproveEnrollment(enr)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Approve &amp; Register
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRejectEnrollment(enr)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FF5252]/20 border border-[#FF5252]/40 text-[#FF8A8A]"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Step 3 & 4: Device-Wise Suspicious Activity & Scan Matrix */}
+      <div className="rounded bg-[#06110A] border border-[#04BF55]/25 overflow-hidden text-xs">
+        <div className="px-4 py-2.5 bg-[#0D2215] border-b border-[#04BF55]/20 font-semibold text-[#FFFFFF] flex items-center justify-between">
+          <span>Company Fleet — Device-Wise Suspicious Activity &amp; Permission Scan Status</span>
+          <span className="font-mono text-[#12DB69]">{devices.length} device(s)</span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[#04BF55]/25 text-[#12DB69]">
+                <th className="py-2 px-3">Device / ID / Dept</th>
+                <th className="py-2 px-3">IP &amp; OS / Agent</th>
+                <th className="py-2 px-3">Status &amp; Timestamps</th>
+                <th className="py-2 px-3">Consent &amp; Permissions</th>
+                <th className="py-2 px-3">Threat Status / Risk</th>
+                <th className="py-2 px-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#04BF55]/15">
+              {devices.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-[#8EB89C] font-mono">
+                    No organization devices registered yet.
+                  </td>
+                </tr>
+              ) : (
+                devices.map((dev) => {
+                  const enabledPerms = Object.entries(dev.monitoringPermissions || {})
+                    .filter(([, v]) => Boolean(v))
+                    .map(([k]) => k);
+                  return (
+                  <tr key={dev.endpointId} className="hover:bg-[#0D2215]/60">
+                    <td className="py-2 px-3">
+                      <div className="font-mono font-bold text-[#FFFFFF]">{dev.deviceName || dev.hostname}</div>
+                      <div className="text-[10px] font-mono text-[#8EB89C]">{dev.endpointId}</div>
+                      <div className="text-[11px] font-mono text-[#12DB69]">{dev.department}</div>
+                    </td>
+                    <td className="py-2 px-3 font-mono">
+                      <div className="text-[#EBF5EE]">{dev.ipAddress}</div>
+                      <div className="text-[11px] text-[#8EB89C]">{dev.osVersion}</div>
+                      <div className="text-[10px] text-[#38BDF8]">{dev.agentVersion || 'APT-Sentinel-Agent'}</div>
+                    </td>
+                    <td className="py-2 px-3 font-mono">
+                      <div className={dev.heartbeatState === 'ONLINE' ? 'text-[#12DB69] font-bold' : 'text-[#FF8A8A]'}>
+                        {dev.heartbeatState} · CPU {dev.cpuUsage}% / RAM {dev.memUsage}%
+                      </div>
+                      <div className="text-[10px] text-[#8EB89C]">
+                        Enrolled: {dev.enrolledAt ? new Date(dev.enrolledAt).toLocaleDateString() : '—'}
+                      </div>
+                      <div className="text-[10px] text-[#8EB89C]">
+                        Last Seen: {dev.lastSeenAt ? new Date(dev.lastSeenAt).toLocaleString() : 'Never'}
+                      </div>
+                    </td>
+                    <td className="py-2 px-3 font-mono">
+                      <span
+                        className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                          dev.consentStatus === 'REVOKED' || dev.isAuthorized === false
+                            ? 'bg-[#FF5252]/20 text-[#FF8A8A]'
+                            : 'bg-[#04BF55]/20 text-[#12DB69]'
+                        }`}
+                      >
+                        {dev.consentStatus || 'GRANTED'}
+                      </span>
+                      <div className="text-[10px] text-[#8EB89C] mt-1 max-w-[200px] truncate" title={enabledPerms.join(', ')}>
+                        {enabledPerms.length > 0 ? enabledPerms.join(', ') : 'Default telemetry'}
+                      </div>
+                    </td>
+                    <td className="py-2 px-3 whitespace-nowrap">
+                      <span className={`px-2 py-0.5 rounded border font-mono text-[10px] ${threatBadge(dev.threatStatus)}`}>
+                        {dev.threatStatus.replace(/_/g, ' ')} · {dev.riskScore}/100
+                      </span>
+                      <div className="text-[11px] font-mono text-[#8EB89C] mt-1">
+                        {dev.openAlertsCount} alert(s) · {dev.detectionCount} hit(s)
+                      </div>
+                      {dev.suspiciousReasons.slice(0, 1).map((r, i) => (
+                        <div key={i} className="text-[10px] text-[#FF8A8A] max-w-[220px] truncate flex items-center gap-1" title={r}>
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span>{r}</span>
+                        </div>
+                      ))}
+                    </td>
+                    <td className="py-2 px-3 text-right space-x-1.5 whitespace-nowrap">
+                      {canOperate && dev.heartbeatState === 'ONLINE' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRequestDeviceScan(dev)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0D2215] border border-[#04BF55]/40 text-[#12DB69] hover:border-[#12DB69] cursor-pointer"
+                        >
+                          <Lock className="w-3 h-3" />
+                          Scan
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPermsDevice(dev);
+                            setDraftPerms(dev.monitoringPermissions || {});
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0D2215] border border-[#38BDF8]/40 text-[#38BDF8] cursor-pointer"
+                          title="Manage monitoring permissions"
+                        >
+                          <Sliders className="w-3 h-3" />
+                          Perms
+                        </button>
+                      )}
+                      {isAdmin && dev.isAuthorized !== false && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRevokeDevice(dev)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#FF5252]/15 border border-[#FF5252]/40 text-[#FF8A8A] cursor-pointer"
+                          title="Revoke access & disconnect device"
+                        >
+                          <ShieldOff className="w-3 h-3" />
+                          Revoke
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSelectEndpoint(dev.endpointId)}
+                        className="px-2.5 py-1 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold cursor-pointer"
+                      >
+                        Details
+                      </button>
+                    </td>
+                  </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {editingPermsDevice && (
+        <div className="p-4 rounded bg-[#0D2215] border border-[#38BDF8]/40 space-y-3 text-xs">
+          <div className="font-bold text-[#FFFFFF]">
+            Manage Monitoring Permissions — {editingPermsDevice.hostname} ({editingPermsDevice.endpointId})
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {PERMISSION_LABELS.map((p) => (
+              <label key={p.key} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#09180F] border border-[#04BF55]/30 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftPerms[p.key])}
+                  onChange={(e) => setDraftPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                  className="accent-[#04BF55]"
+                />
+                <span className="text-[#EBF5EE]">{p.label}</span>
+              </label>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSavePermissions()}
+              className="px-3 py-1.5 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold cursor-pointer"
+            >
+              Save Permissions
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingPermsDevice(null)}
+              className="px-3 py-1.5 rounded bg-[#06110A] border border-[#04BF55]/30 text-[#8EB89C] cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function issuedPlatformCommand(platform: 'Auto' | 'Windows' | 'Linux', winCmd: string, linuxCmd: string | null): string {
+  if (platform === 'Linux' && linuxCmd) return linuxCmd;
+  return winCmd;
+}
