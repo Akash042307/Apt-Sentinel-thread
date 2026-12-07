@@ -100,11 +100,23 @@ def create_permission_request(
     target_ip: str,
     requested_scope: List[str],
     requesting_admin: str,
+    endpoint_uid: Optional[str] = None,
     requesting_device: Optional[str] = None,
     ttl_seconds: Optional[int] = None,
     ip_address: Optional[str] = None,
 ) -> Dict[str, Any]:
-    dev = resolve_authorized_endpoint_by_ip(db, target_ip)
+    if endpoint_uid:
+        dev = db.query(Device).filter(Device.device_uid == endpoint_uid, Device.is_authorized.is_(True)).first()
+        if not dev:
+            raise LookupError(f"Authorized endpoint '{endpoint_uid}' not found.")
+        if dev.status in ("offline", "disabled", "isolated", "revoked"):
+            raise PermissionError(
+                f"Target endpoint '{dev.hostname}' ({dev.ip_address}) is currently '{dev.status}' and cannot receive live permission prompts."
+            )
+        if not dev.agent_token_hash:
+            raise PermissionError(f"Target endpoint '{dev.hostname}' has no active agent authentication token.")
+    else:
+        dev = resolve_authorized_endpoint_by_ip(db, target_ip)
     clean_scope = [s.strip() for s in requested_scope if s and s.strip()][:10]
     if not clean_scope:
         raise ValueError("At least one explicit directory/scope path must be requested.")

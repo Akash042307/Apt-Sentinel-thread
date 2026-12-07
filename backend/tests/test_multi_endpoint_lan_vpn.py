@@ -319,3 +319,92 @@ def test_admin_rejection_denies_token_issuance() -> None:
     assert poll.status_code == 200
     assert poll.json()["status"] == "REJECTED"
     assert "agent_token" not in poll.json()
+
+
+def test_target_device_accept_connects_and_standalone_telemetry_valid() -> None:
+    client = TestClient(app)
+    headers = _setup_admin(client)
+
+    # 1. Admin creates pairing request (auto-connects once target device accepts)
+    req_res = client.post(
+        "/api/endpoints/pairing-code",
+        headers=headers,
+        json={"hostname": "TARGET-WIN11", "department": "Finance"},
+    )
+    assert req_res.status_code == 200, req_res.text
+    code = req_res.json()["invite"]["inviteCode"]
+    assert req_res.json()["invite"]["autoConnectOnAccept"] is True
+
+    # 2. Target device listener discovers incoming pairing request
+    pend = client.get("/api/endpoints/pairing/pending-for-device", params={"hostname": "TARGET-WIN11", "lan_ip": "192.168.1.55"})
+    assert pend.status_code == 200, pend.text
+    assert any(r["inviteCode"] == code for r in pend.json()["requests"])
+
+    # 3. Target device user accepts request -> immediately connects (APPROVED)
+    acc = client.post(
+        "/api/endpoints/pairing/accept",
+        json={
+            "enrollment_code": code,
+            "device_name": "Target Finance Laptop",
+            "hostname": "TARGET-WIN11",
+            "os": "Windows",
+            "os_version": "Windows 11 Pro",
+            "lan_ip": "192.168.1.55",
+            "user_consented": True,
+        },
+    )
+    assert acc.status_code == 201, acc.text
+    acc_body = acc.json()
+    assert acc_body["connected"] is True
+    assert acc_body["status"] == "APPROVED"
+    ep_id = acc_body["endpointId"]
+    enr_uid = acc_body["enrollment"]["enrollmentUid"]
+    claim_secret = acc_body["claim_secret"]
+
+    claim = client.get(f"/api/endpoints/enroll/{enr_uid}/status", headers={"X-Claim-Secret": claim_secret})
+    assert claim.status_code == 200
+    token = claim.json()["agent_token"]
+
+    # 4. Standalone collector telemetry aliases (summary/pid/dest_ip) succeed without 422
+    tel = client.post(
+        "/api/telemetry/events",
+        headers={"X-Agent-Token": token},
+        json={
+            "endpoint_id": ep_id,
+            "hostname": "TARGET-WIN11",
+            "events": [
+                {
+                    "event_type": "process_start",
+                    "process_name": "powershell.exe",
+                    "pid": 4312,
+                    "summary": "Standalone process observation for TARGET-WIN11",
+                }
+            ],
+        },
+    )
+    assert tel.status_code == 200, tel.text
+    assert tel.json()["ingested"] == 1
+
+    # 4b. Universal device security scan succeeds for ANY authorized connected device
+    uscan = client.post(
+        f"/api/endpoints/{ep_id}/universal-scan",
+        headers=headers,
+        json={},
+    )
+    assert uscan.status_code == 200, uscan.text
+    assert uscan.json()["scan"]["status"] in ("completed_clean", "threat_detected")
+    assert uscan.json()["scan"]["progressPct"] == 100
+
+    # 5. Second request rejected on target device stays disconnected
+    req_res2 = client.post(
+        "/api/endpoints/pairing-code",
+        headers=headers,
+        json={"hostname": "DECLINED-PC", "department": "QA"},
+    )
+    code2 = req_res2.json()["invite"]["inviteCode"]
+    rej = client.post(
+        "/api/endpoints/pairing/reject",
+        json={"enrollment_code": code2, "hostname": "DECLINED-PC", "reason": "User declined on device"},
+    )
+    assert rej.status_code == 200
+    assert rej.json()["enrollment"]["status"] == "REJECTED"

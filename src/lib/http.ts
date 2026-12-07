@@ -121,7 +121,7 @@ export async function safeFetchJson<T = unknown>(
   path: string,
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
-  const { timeoutMs = 15000, ...fetchInit } = init;
+  const { timeoutMs = 45000, ...fetchInit } = init;
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 

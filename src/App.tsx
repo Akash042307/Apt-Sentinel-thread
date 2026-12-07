@@ -7,7 +7,7 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import { clearApiTokens, safeFetchJson } from './lib/apiClient.ts';
-import { API_BASE_URL, buildApiUrl, getBackendOrigin } from './lib/http.ts';
+import { API_BASE_URL, buildApiUrl, getBackendOrigin, getWsBaseUrl } from './lib/http.ts';
 import { firebaseAuth } from './lib/firebase.ts';
 import {
   completeFirebasePhoneSignIn,
@@ -72,6 +72,7 @@ import { Sidebar } from './components/Sidebar.tsx';
 import { CyberCircuitCanvas } from './components/CyberCircuitCanvas.tsx';
 import { TerminalRain } from './components/TerminalRain.tsx';
 import { OverviewView } from './components/views/OverviewView.tsx';
+import { PairDeviceScreen } from './components/views/PairDeviceScreen.tsx';
 import { LiveMonitoringView } from './components/views/LiveMonitoringView.tsx';
 import { PublicIpMonitorView } from './components/views/PublicIpMonitorView.tsx';
 import { AuthorizedDeviceMonitorView } from './components/views/AuthorizedDeviceMonitorView.tsx';
@@ -154,6 +155,14 @@ export interface WazuhConnectorState {
 }
 
 function SocWorkspace() {
+  const [pairCodeRoute, setPairCodeRoute] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const pairParam = params.get('pair');
+    if (pairParam !== null) return pairParam;
+    if (window.location.pathname === '/pair') return '';
+    return null;
+  });
   const [authReady, setAuthReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<SocUser | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -384,7 +393,12 @@ function SocWorkspace() {
   // Firestore real-time subscriptions once authenticated
   useEffect(() => {
     if (!currentUser) return;
-    const handleErr = (err: Error) => setBannerError(err.message);
+    const handleErr = (err: Error) => {
+      if (getStoredToken() && err.message.includes('Firestore')) {
+        return;
+      }
+      setBannerError(err.message);
+    };
     const unsubs = [
       subscribeOrgCollection<EndpointRecord>('endpoints', setFsEndpoints, handleErr, 150),
       subscribeOrgCollection<SecurityEventRecord>(
@@ -548,8 +562,7 @@ function SocWorkspace() {
       setWsStatus('disconnected');
       return;
     }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsBase = (import.meta.env.VITE_WS_BASE_URL || `${proto}//${window.location.host}`).replace(/\/+$/, '');
+    const wsBase = getWsBaseUrl();
     const token = getStoredToken();
     const wsUrl = `${wsBase}/ws/monitoring${token ? `?token=${encodeURIComponent(token)}` : ''}`;
     let socket: WebSocket | null = null;
@@ -676,6 +689,16 @@ function SocWorkspace() {
             }
           } else if (parsed.type === 'ml:trained') {
             setMlMetrics(parsed.payload as MlModelMetrics);
+          } else if (
+            parsed.type === 'ENROLLMENT_APPROVED' ||
+            parsed.type === 'ENDPOINT_REVOKED' ||
+            parsed.type === 'DEVICE_REGISTERED'
+          ) {
+            void safeFetchJson<{ endpoints?: EndpointRecord[] }>('/api/endpoints')
+              .then((res) => {
+                if (Array.isArray(res.endpoints)) setSrvEndpoints(res.endpoints);
+              })
+              .catch(() => undefined);
           }
         } catch {
           // Ignore malformed frame
@@ -1166,6 +1189,20 @@ function SocWorkspace() {
     return data;
   };
 
+  if (pairCodeRoute !== null) {
+    return (
+      <PairDeviceScreen
+        initialCode={pairCodeRoute}
+        onExitToDashboard={() => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, '', '/');
+          }
+          setPairCodeRoute(null);
+        }}
+      />
+    );
+  }
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#040B06] text-[#8EB89C] flex items-center justify-center text-sm">
@@ -1183,6 +1220,7 @@ function SocWorkspace() {
         onGoogleSignIn={handleGoogleSignIn}
         onSendPhoneOtp={handleSendPhoneOtp}
         onVerifyPhoneOtp={handleVerifyPhoneOtp}
+        onOpenPairDevice={() => setPairCodeRoute('')}
         authLoading={authLoading}
         error={authError}
         onClearFeedback={() => setAuthError(null)}

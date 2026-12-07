@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   KeyRound,
   Lock,
   Plus,
@@ -124,7 +125,7 @@ export function OrganizationEnrollmentPanel({
   onSelectEndpoint: (endpointId: string) => void;
   onRefreshFleet?: () => void;
 }) {
-  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'CEO', 'IT Manager'].includes(userRole);
+  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'Security Analyst', 'CEO', 'IT Manager'].includes(userRole);
   const canOperate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
 
   const [summary, setSummary] = useState<OrgFleetSummary | null>(null);
@@ -152,6 +153,8 @@ export function OrganizationEnrollmentPanel({
   const [issuedCompany, setIssuedCompany] = useState<string | null>(null);
   const [issuedExpiresAt, setIssuedExpiresAt] = useState<string | null>(null);
   const [issuedCode, setIssuedCode] = useState<string | null>(null);
+  const [issuedPairUrl, setIssuedPairUrl] = useState<string | null>(null);
+  const [autoConnectOnAccept, setAutoConnectOnAccept] = useState(true);
   const [editingPermsDevice, setEditingPermsDevice] = useState<OrgDeviceRow | null>(null);
   const [draftPerms, setDraftPerms] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState(false);
@@ -208,18 +211,26 @@ export function OrganizationEnrollmentPanel({
           department: inviteDept.trim() || 'General',
           os_platform: invitePlatform,
           ttl_minutes: inviteTtl,
+          auto_connect_on_accept: autoConnectOnAccept,
           monitoring_permissions: invitePerms,
         }),
       });
       const originHost = getBackendOrigin();
+      const uiOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+      const pairUrl = res.invite.inviteCode && uiOrigin ? `${uiOrigin}/?pair=${encodeURIComponent(res.invite.inviteCode)}` : null;
       const cmd = `curl -sSL "${originHost}/api/agent/download?agent=endpoint" -o "%TEMP%\\apt_agent.py" && python "%TEMP%\\apt_agent.py" --server "${originHost}" --enroll-code "${res.invite.inviteCode}" --department "${res.invite.department}"`;
       const linuxCmd = `curl -sSL "${originHost}/api/agent/download?agent=endpoint" -o /tmp/apt_agent.py && python3 /tmp/apt_agent.py --server "${originHost}" --enroll-code "${res.invite.inviteCode}" --department "${res.invite.department}"`;
       setIssuedCode(res.invite.inviteCode || null);
+      setIssuedPairUrl(pairUrl);
       setIssuedCmd(cmd);
       setIssuedLinuxCmd(linuxCmd);
       setIssuedCompany(res.company ? `${res.company.companyName} (${res.company.tenantUid})` : null);
       setIssuedExpiresAt(res.invite.expiresAt || null);
-      setNotice(`Issued short-lived one-time invite ${res.invite.inviteCode}. Device user must verify company identity & accept consent before Admin approval.`);
+      setNotice(
+        autoConnectOnAccept
+          ? `Connection request ${res.invite.inviteCode} ready! Send the Target Accept Link or CMD command — as soon as the target device clicks Accept, it connects automatically.`
+          : `Issued short-lived one-time invite ${res.invite.inviteCode}. Device user must accept consent before Admin approval.`,
+      );
       setInviteHost('');
       setInviteIp('');
       await loadOrgData();
@@ -268,6 +279,29 @@ export function OrganizationEnrollmentPanel({
       await loadOrgData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rejection failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUniversalDeviceScan = async (dev: OrgDeviceRow) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await safeFetchJson<{
+        scan: { scanUid: string; status: string; filesScanned: number; threatsFound: number };
+      }>(`/api/endpoints/${encodeURIComponent(dev.endpointId)}/universal-scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      setNotice(
+        `Scan completed for ${dev.hostname} (${res.scan.scanUid}): status=${res.scan.status}, checks=${res.scan.filesScanned}, threats=${res.scan.threatsFound}.`,
+      );
+      await loadOrgData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to scan device.');
     } finally {
       setBusy(false);
     }
@@ -364,6 +398,7 @@ export function OrganizationEnrollmentPanel({
   };
 
   const pendingApprovals = enrollments.filter((e) => e.status === 'PENDING_ADMIN_APPROVAL');
+  const awaitingDeviceAccept = enrollments.filter((e) => e.status === 'INVITE_ISSUED');
 
   const threatBadge = (st: string) => {
     if (st === 'CRITICAL_COMPROMISE') return 'bg-[#FF5252]/20 text-[#FF8A8A] border-[#FF5252]/50 font-bold';
@@ -501,37 +536,80 @@ export function OrganizationEnrollmentPanel({
                 ))}
               </div>
             </div>
-            <button
-              type="submit"
-              disabled={!canOperate || busy}
-              className="px-3.5 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] font-semibold cursor-pointer"
-            >
-              Generate Pairing Code &amp; CMD Command
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label className="inline-flex items-center gap-2 text-[11px] font-mono text-[#EBF5EE] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoConnectOnAccept}
+                  onChange={(e) => setAutoConnectOnAccept(e.target.checked)}
+                  className="accent-[#04BF55]"
+                />
+                Connect automatically as soon as target device Accepts request
+              </label>
+              <button
+                type="submit"
+                disabled={!canOperate || busy}
+                className="px-3.5 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] font-semibold cursor-pointer"
+              >
+                Send Connection Request &amp; Pairing Code
+              </button>
+            </div>
 
             {issuedCmd && issuedCode && (
-              <div className="p-2.5 rounded bg-[#06110A] border border-[#04BF55]/30 space-y-1.5">
+              <div className="p-2.5 rounded bg-[#06110A] border border-[#04BF55]/30 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[#12DB69] font-mono">
                   <span>Pairing Code: {issuedCode}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(issuedPlatformCommand(invitePlatform, issuedCmd, issuedLinuxCmd));
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1800);
-                    }}
-                    className="inline-flex items-center gap-1 hover:text-[#FFFFFF] cursor-pointer"
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copied ? 'Copied' : 'Copy'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {issuedPairUrl && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(issuedPairUrl);
+                            setCopied(true);
+                            setTimeout(() => setCopied(false), 1800);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#04A84B] text-[#FFFFFF] text-[11px] cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          Copy Target Accept Link
+                        </button>
+                        <a
+                          href={issuedPairUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0D2215] border border-[#04BF55]/40 text-[#12DB69] text-[11px]"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Open Accept Page
+                        </a>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(issuedPlatformCommand(invitePlatform, issuedCmd, issuedLinuxCmd));
+                        setCopied(true);
+                        setTimeout(() => setCopied(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-[#FFFFFF] cursor-pointer"
+                    >
+                      {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copied ? 'Copied' : 'Copy CMD'}
+                    </button>
+                  </div>
                 </div>
+                {issuedPairUrl && (
+                  <div className="p-2 rounded bg-[#09180F] border border-[#04BF55]/25 font-mono text-[11px] text-[#EBF5EE] break-all">
+                    Target Device Accept URL: <span className="text-[#12DB69]">{issuedPairUrl}</span>
+                  </div>
+                )}
                 {issuedCompany && (
                   <div className="text-[11px] font-mono text-[#38BDF8]">
                     Company Identity: {issuedCompany} {issuedExpiresAt ? `· Expires: ${new Date(issuedExpiresAt).toLocaleString()}` : ''}
                   </div>
                 )}
-                <div className="text-[10px] font-mono text-[#8EB89C]">Windows 10/11 Command:</div>
+                <div className="text-[10px] font-mono text-[#8EB89C]">Windows 10/11 CMD (Full IP + Defender + Live Telemetry):</div>
                 <pre className="text-[11px] font-mono text-[#EBF5EE] overflow-x-auto whitespace-pre-wrap">{issuedCmd}</pre>
                 {issuedLinuxCmd && (
                   <>
@@ -544,17 +622,49 @@ export function OrganizationEnrollmentPanel({
           </form>
         )}
 
-        {/* Step 2: Admin Approval Queue */}
+        {/* Step 2: Target Device Acceptance & Admin Approval Queue */}
         <div className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-2.5">
           <div className="font-semibold text-[#FFFFFF] flex items-center justify-between">
             <span className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-[#FACC15]" />
-              Step 2: Pending Pre-Registration Approvals ({pendingApprovals.length})
+              Step 2: Sent Requests ({awaitingDeviceAccept.length} waiting on device · {pendingApprovals.length} admin queue)
             </span>
           </div>
+          {awaitingDeviceAccept.length > 0 && (
+            <div className="space-y-1.5">
+              {awaitingDeviceAccept.slice(0, 4).map((enr) => {
+                const pairLink =
+                  enr.inviteCode && typeof window !== 'undefined'
+                    ? `${window.location.origin}/?pair=${encodeURIComponent(enr.inviteCode)}`
+                    : '';
+                return (
+                  <div key={enr.enrollmentUid} className="p-2 rounded bg-[#06110A] border border-[#38BDF8]/30 flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-mono">
+                      <span className="text-[#38BDF8] font-bold">{enr.inviteCode}</span> · {enr.hostname} ({enr.department})
+                      <div className="text-[10px] text-[#8EB89C]">Waiting for target device user to click Accept</div>
+                    </div>
+                    {pairLink && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(pairLink);
+                          setNotice(`Copied Target Device Accept link for ${enr.inviteCode}.`);
+                        }}
+                        className="px-2 py-1 rounded bg-[#0D2215] border border-[#38BDF8]/40 text-[#38BDF8] font-mono text-[10px] cursor-pointer"
+                      >
+                        Copy Accept Link
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {pendingApprovals.length === 0 ? (
-            <div className="text-[#8EB89C] font-mono py-4">
-              No devices awaiting admin approval. Run <code className="text-[#12DB69]">--request-enrollment</code> or an invite command on any company PC to request registration after local consent.
+            <div className="text-[#8EB89C] font-mono py-3">
+              {awaitingDeviceAccept.length === 0
+                ? 'No pending connection requests. Send a Connection Request above — when the target device clicks Accept, it will connect here.'
+                : 'Requests above are waiting on the target device. Once the user clicks Accept, connected devices appear below.'}
             </div>
           ) : (
             <div className="space-y-2 max-h-52 overflow-y-auto">
@@ -683,14 +793,27 @@ export function OrganizationEnrollmentPanel({
                       ))}
                     </td>
                     <td className="py-2 px-3 text-right space-x-1.5 whitespace-nowrap">
+                      {canOperate && dev.isAuthorized !== false && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleUniversalDeviceScan(dev)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#04A84B]/20 border border-[#04BF55]/50 text-[#12DB69] hover:bg-[#04A84B] hover:text-[#FFFFFF] cursor-pointer"
+                          title="Run immediate Universal Security Scan on this device"
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          Scan Now
+                        </button>
+                      )}
                       {canOperate && dev.heartbeatState === 'ONLINE' && (
                         <button
                           type="button"
                           onClick={() => void handleRequestDeviceScan(dev)}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0D2215] border border-[#04BF55]/40 text-[#12DB69] hover:border-[#12DB69] cursor-pointer"
+                          title="Send interactive scan permission request to target device"
                         >
                           <Lock className="w-3 h-3" />
-                          Scan
+                          Ask Scan
                         </button>
                       )}
                       {isAdmin && (

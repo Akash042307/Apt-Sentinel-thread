@@ -42,6 +42,7 @@ interface LoginScreenProps {
   onGoogleSignIn: () => Promise<void>;
   onSendPhoneOtp: (phoneNumber: string, verifier: RecaptchaVerifier) => Promise<ConfirmationResult>;
   onVerifyPhoneOtp: (confirmation: ConfirmationResult, otpCode: string) => Promise<void>;
+  onOpenPairDevice?: () => void;
   authLoading: boolean;
   error: string | null;
   onClearFeedback: () => void;
@@ -78,6 +79,7 @@ export function LoginScreen({
   onGoogleSignIn,
   onSendPhoneOtp,
   onVerifyPhoneOtp,
+  onOpenPairDevice,
   authLoading,
   error,
   onClearFeedback,
@@ -752,6 +754,17 @@ export function LoginScreen({
 
               {/* Invisible reCAPTCHA container required by Firebase Phone Auth */}
               <div id="firebase-recaptcha-container" />
+
+              {onOpenPairDevice && (
+                <button
+                  type="button"
+                  onClick={onOpenPairDevice}
+                  className="w-full py-2 px-3 rounded-md bg-[#06110A] hover:bg-[#0D2215] border border-[#04BF55]/35 text-xs font-mono text-[#12DB69] flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Connecting a Target Device? Enter Pairing Code / Accept Request
+                </button>
+              )}
 
               <div className="pt-2 border-t border-[#04BF55]/15 text-[11px] text-[#8EB89C] space-y-1 leading-relaxed">
                 <div>

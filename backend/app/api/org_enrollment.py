@@ -30,8 +30,15 @@ from ..models.entities import (
 )
 from ..services.audit_service import record_audit_log
 from ..services.endpoint_permission_service import create_permission_request
+from ..services.threat_intel_service import analyze_indicator
 from ..services.usb_security_service import security_events_ws
 from ..services.websocket_bridge import broadcast_security_event_both
+from ..services.windows_monitor import (
+    collect_network_connections,
+    collect_running_processes,
+    collect_system_metrics,
+    inspect_suspicious_host_activity,
+)
 from .devices import compute_heartbeat_state
 from .endpoints_v2 import refresh_offline_endpoints
 
@@ -104,6 +111,7 @@ class InviteEnrollmentPayload(BaseModel):
     os_platform: str = Field(default="Auto", pattern="^(Auto|Windows|Linux)$")
     department: str = Field(default="Engineering", min_length=2, max_length=128)
     ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    auto_connect_on_accept: bool = Field(default=False)
     monitoring_permissions: Optional[Dict[str, bool]] = None
 
 
@@ -150,6 +158,12 @@ class UpdateEndpointPermissionsPayload(BaseModel):
     monitoring_permissions: Dict[str, bool]
     consent_status: Optional[str] = Field(default=None, pattern="^(GRANTED|REVOKED)$")
     reason: Optional[str] = Field(default=None, max_length=300)
+
+
+class PairingRejectPayload(BaseModel):
+    enrollment_code: str = Field(min_length=4, max_length=64)
+    hostname: Optional[str] = Field(default=None, max_length=255)
+    reason: Optional[str] = Field(default="Declined on target device", max_length=300)
 
 
 class EnrollmentDecisionPayload(BaseModel):
@@ -206,6 +220,7 @@ def _serialize_enrollment(r: DeviceEnrollmentRequest) -> Dict[str, Any]:
         "agentVersion": r.agent_version,
         "userConsented": r.user_consented,
         "consentStatus": getattr(r, "consent_status", "PENDING") or ("GRANTED" if r.user_consented else "PENDING"),
+        "autoConnectOnAccept": bool(getattr(r, "auto_connect_on_accept", False)),
         "monitoringPermissions": getattr(r, "monitoring_permissions", None) or dict(DEFAULT_MONITORING_PERMISSIONS),
         "tenantId": getattr(r, "tenant_id", 1) or 1,
         "approvedEndpointUid": r.approved_endpoint_uid,
@@ -254,6 +269,7 @@ def _create_invite_code_row(
         department=payload.department.strip(),
         user_consented=False,
         consent_status="PENDING",
+        auto_connect_on_accept=bool(getattr(payload, "auto_connect_on_accept", False)),
         monitoring_permissions=_sanitize_permissions(payload.monitoring_permissions),
         tenant_id=getattr(current_user, "tenant_id", 1) or 1,
         status="INVITE_ISSUED",
@@ -307,13 +323,25 @@ async def create_org_enrollment_invite(
 
 
 @router.post("/api/endpoints/enroll-code", dependencies=[Depends(rate_limit(30))])
-@router.post("/api/endpoints/pairing-code", dependencies=[Depends(rate_limit(30))])
 async def create_endpoint_enrollment_code(
     payload: InviteEnrollmentPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Security Analyst")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    return _create_invite_code_row(payload, request, current_user, db)
+
+
+@router.post("/api/endpoints/pairing-code", dependencies=[Depends(rate_limit(30))])
+async def create_endpoint_pairing_code(
+    payload: InviteEnrollmentPayload,
+    request: Request,
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    # Pairing requests sent from the dashboard auto-connect as soon as the target device accepts (unless overridden)
+    if "auto_connect_on_accept" not in payload.model_fields_set:
+        payload.auto_connect_on_accept = True
     return _create_invite_code_row(payload, request, current_user, db)
 
 
@@ -345,9 +373,87 @@ def verify_enrollment_invite_code(
         "requestedBy": row.requested_by,
         "targetHostname": row.hostname,
         "department": row.department,
+        "autoConnectOnAccept": bool(getattr(row, "auto_connect_on_accept", False)),
         "monitoringPermissions": getattr(row, "monitoring_permissions", None) or dict(DEFAULT_MONITORING_PERMISSIONS),
         "expiresAt": exp.isoformat(),
     }
+
+
+def _activate_device_for_enrollment(
+    row: DeviceEnrollmentRequest,
+    *,
+    db: Session,
+    actor_user_id: Optional[int],
+    actor_name: str,
+    actor_role: str,
+    audit_action: str,
+    client_ip: Optional[str],
+    reason: str,
+    device_name: Optional[str] = None,
+    department: Optional[str] = None,
+) -> tuple[Device, str]:
+    """Create and authorize the Device record for a consented enrollment row."""
+    dept = (department or row.department or "General").strip()
+    dev_name = (device_name or row.device_name or row.hostname).strip()
+    clean_host = "".join(c if c.isalnum() or c in "-_" else "_" for c in row.hostname.strip())
+    device_uid = f"ep_{clean_host}_{secrets.token_hex(3)}"
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+
+    dev = Device(
+        device_uid=device_uid,
+        device_name=dev_name,
+        hostname=row.hostname,
+        ip_address=row.ip_address,
+        lan_ip=row.lan_ip or row.ip_address,
+        vpn_ip=row.vpn_ip,
+        connection_mode=row.connection_mode or "LAN",
+        approval_status="APPROVED",
+        ip_addresses=row.ip_addresses or [row.ip_address],
+        mac_address=row.mac_address,
+        host_username=row.host_username,
+        os_name=row.os_name,
+        os_version=row.os_version,
+        architecture=row.architecture,
+        agent_version=row.agent_version,
+        status="active",
+        health_score=100,
+        agent_token_hash=token_hash,
+        is_authorized=True,
+        enrolled_at=now,
+        consent_status="GRANTED",
+        consented_by=row.host_username or row.requested_by,
+        consented_at=row.created_at or now,
+        monitoring_permissions=_sanitize_permissions(getattr(row, "monitoring_permissions", None)),
+        last_heartbeat=now,
+        tags=["org-enrolled", dept, row.connection_mode or "LAN"],
+        tenant_id=getattr(row, "tenant_id", None) or 1,
+        owner_user_id=actor_user_id,
+    )
+    db.add(dev)
+
+    row.status = "APPROVED"
+    row.device_name = dev_name
+    row.department = dept
+    row.approved_endpoint_uid = device_uid
+    row.decided_by = actor_name
+    row.decision_reason = reason
+    row.decided_at = now
+    row.encrypted_agent_token = _xor_wrap_token(raw_token, row.claim_secret_hash or "")
+
+    record_audit_log(
+        db,
+        actor_user_id=actor_user_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        action=audit_action,
+        target_type="endpoint",
+        target_id=device_uid,
+        details=f"Connected device {row.hostname} ({row.connection_mode or 'LAN'} IP={row.ip_address}, dept={dept}): {reason}",
+        ip_address=client_ip,
+    )
+    return dev, raw_token
 
 
 @router.post("/api/endpoints/pre-register", status_code=status.HTTP_201_CREATED, dependencies=[Depends(rate_limit(20))])
@@ -547,10 +653,53 @@ async def enroll_multi_laptop_endpoint(
     row.consent_status = "GRANTED"
     row.monitoring_permissions = _sanitize_permissions(payload.monitoring_permissions or getattr(row, "monitoring_permissions", None))
     row.claim_secret_hash = claim_hash
-    row.status = "PENDING_ADMIN_APPROVAL"
     row.requested_by = payload.username or payload.hostname
     row.expires_at = now + timedelta(minutes=30)
 
+    if getattr(row, "auto_connect_on_accept", False):
+        dev, _raw_token = _activate_device_for_enrollment(
+            row,
+            db=db,
+            actor_user_id=None,
+            actor_name=payload.username or payload.hostname,
+            actor_role="endpoint",
+            audit_action="ORG_DEVICE_ACCEPTED_CONNECTED",
+            client_ip=client_ip,
+            reason=f"Accepted pairing request {code} on target device; auto-connected",
+            device_name=row.device_name,
+            department=row.department,
+        )
+        db.commit()
+        db.refresh(row)
+        serialized = _serialize_enrollment(row)
+        await broadcast_security_event_both("ENROLLMENT_APPROVED", serialized, security_events_ws)
+        await broadcast_security_event_both(
+            "telemetry:endpoint",
+            {
+                "id": dev.device_uid,
+                "endpointId": dev.device_uid,
+                "hostname": dev.hostname,
+                "ipAddress": dev.ip_address,
+                "os": dev.os_name,
+                "osVersion": dev.os_version,
+                "status": dev.status,
+                "heartbeatState": "ONLINE",
+                "healthScore": dev.health_score,
+                "lastHeartbeat": dev.last_heartbeat.isoformat() if dev.last_heartbeat else now.isoformat(),
+            },
+            security_events_ws,
+        )
+        return {
+            "success": True,
+            "connected": True,
+            "status": "APPROVED",
+            "endpointId": dev.device_uid,
+            "enrollment": serialized,
+            "claim_secret": claim_secret,
+            "message": f"Target device {row.hostname} accepted the request and is now connected ({dev.device_uid}).",
+        }
+
+    row.status = "PENDING_ADMIN_APPROVAL"
     record_audit_log(
         db,
         actor_user_id=None,
@@ -568,11 +717,91 @@ async def enroll_multi_laptop_endpoint(
     await broadcast_security_event_both("ENROLLMENT_REQUESTED", serialized, security_events_ws)
     return {
         "success": True,
+        "connected": False,
         "status": "PENDING_ADMIN_APPROVAL",
         "enrollment": serialized,
         "claim_secret": claim_secret,
         "message": "Enrollment request submitted. Waiting for SOC Administrator approval.",
     }
+
+
+@router.post("/api/endpoints/pairing/accept", status_code=status.HTTP_201_CREATED, dependencies=[Depends(rate_limit(20))])
+async def accept_pairing_request(
+    payload: EndpointEnrollPayload,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Accept an incoming Admin pairing request from a target device (browser or agent) and connect it."""
+    return await enroll_multi_laptop_endpoint(payload, request, db)
+
+
+@router.post("/api/endpoints/pairing/reject", dependencies=[Depends(rate_limit(20))])
+async def reject_pairing_request_from_device(
+    payload: PairingRejectPayload,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Target device explicitly rejects an incoming pairing request."""
+    code = payload.enrollment_code.strip().upper()
+    row = db.query(DeviceEnrollmentRequest).filter(DeviceEnrollmentRequest.invite_code == code).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Pairing request not found.")
+    if row.status != "INVITE_ISSUED":
+        raise HTTPException(status_code=409, detail=f"Pairing request already handled (status={row.status}).")
+    row.status = "REJECTED"
+    row.decided_by = payload.hostname or "target-device"
+    row.decision_reason = payload.reason or "Declined by target device user"
+    row.decided_at = datetime.now(timezone.utc)
+    record_audit_log(
+        db,
+        actor_user_id=None,
+        actor_name=payload.hostname or "target-device",
+        actor_role="endpoint",
+        action="ORG_DEVICE_DECLINED",
+        target_type="enrollment",
+        target_id=row.enrollment_uid,
+        details=f"Target device declined pairing request {code}: {row.decision_reason}",
+        ip_address=request.client.host if request.client else None,
+    )
+    db.commit()
+    db.refresh(row)
+    serialized = _serialize_enrollment(row)
+    await broadcast_security_event_both("ENROLLMENT_REJECTED", serialized, security_events_ws)
+    return {"success": True, "enrollment": serialized}
+
+
+@router.get("/api/endpoints/pairing/pending-for-device", dependencies=[Depends(rate_limit(60))])
+def list_pending_pairings_for_target_device(
+    hostname: str,
+    lan_ip: Optional[str] = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Allow a target PC running `--listen` to discover incoming pairing requests from the Admin dashboard."""
+    now = datetime.now(timezone.utc)
+    clean_host = hostname.strip().lower()
+    client_ip = (request.client.host if request and request.client else None) or ""
+    rows = (
+        db.query(DeviceEnrollmentRequest)
+        .filter(DeviceEnrollmentRequest.status == "INVITE_ISSUED")
+        .order_by(DeviceEnrollmentRequest.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    matches: List[Dict[str, Any]] = []
+    for row in rows:
+        exp = row.expires_at.replace(tzinfo=timezone.utc) if row.expires_at.tzinfo is None else row.expires_at
+        if now >= exp:
+            continue
+        target_host = (row.hostname or "").strip().lower()
+        target_ip = (row.ip_address or "").strip()
+        is_generic = target_host in ("", "workstation-pc", "new-workstation", "any-device", "any")
+        host_match = target_host == clean_host
+        ip_match = bool(target_ip and target_ip != "0.0.0.0" and target_ip in (lan_ip or "", client_ip))
+        if host_match or ip_match or is_generic:
+            company = _resolve_company_identity(db, getattr(row, "tenant_id", 1))
+            matches.append({**_serialize_enrollment(row), "company": company})
+    return {"success": True, "requests": matches}
 
 
 @router.get("/api/endpoints/pending")
@@ -651,72 +880,40 @@ async def _approve_enrollment_row(
     if not row.user_consented:
         raise HTTPException(status_code=422, detail="Cannot approve device without explicit local user consent.")
 
-    dept = (payload.department or row.department or "General").strip()
-    dev_name = (payload.device_name or row.device_name or row.hostname).strip()
-    clean_host = "".join(c if c.isalnum() or c in "-_" else "_" for c in row.hostname.strip())
-    device_uid = f"ep_{clean_host}_{secrets.token_hex(3)}"
-    raw_token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    now = datetime.now(timezone.utc)
-
-    dev = Device(
-        device_uid=device_uid,
-        device_name=dev_name,
-        hostname=row.hostname,
-        ip_address=row.ip_address,
-        lan_ip=row.lan_ip or row.ip_address,
-        vpn_ip=row.vpn_ip,
-        connection_mode=row.connection_mode or "LAN",
-        approval_status="APPROVED",
-        ip_addresses=row.ip_addresses or [row.ip_address],
-        mac_address=row.mac_address,
-        host_username=row.host_username,
-        os_name=row.os_name,
-        os_version=row.os_version,
-        architecture=row.architecture,
-        agent_version=row.agent_version,
-        status="active",
-        health_score=100,
-        agent_token_hash=token_hash,
-        is_authorized=True,
-        enrolled_at=now,
-        consent_status="GRANTED",
-        consented_by=row.host_username or row.requested_by,
-        consented_at=row.created_at or now,
-        monitoring_permissions=_sanitize_permissions(getattr(row, "monitoring_permissions", None)),
-        last_heartbeat=now,
-        tags=["org-enrolled", dept, row.connection_mode or "LAN"],
-        tenant_id=getattr(row, "tenant_id", None) or current_user.tenant_id,
-        owner_user_id=current_user.id,
-    )
-    db.add(dev)
-
-    row.status = "APPROVED"
-    row.device_name = dev_name
-    row.department = dept
-    row.approved_endpoint_uid = device_uid
-    row.decided_by = current_user.email
-    row.decision_reason = payload.reason or "Approved by Organization Security Administrator"
-    row.decided_at = now
-    row.encrypted_agent_token = _xor_wrap_token(raw_token, row.claim_secret_hash or "")
-
-    record_audit_log(
-        db,
+    dev, _raw_token = _activate_device_for_enrollment(
+        row,
+        db=db,
         actor_user_id=current_user.id,
-        actor_name=current_user.full_name,
+        actor_name=current_user.email,
         actor_role=current_user.role.name if current_user.role else "Admin",
-        action="ORG_DEVICE_APPROVED_REGISTERED",
-        target_type="endpoint",
-        target_id=device_uid,
-        details=f"Approved & registered device {row.hostname} ({row.connection_mode or 'LAN'} IP={row.ip_address}, dept={dept}).",
-        ip_address=request.client.host if request.client else None,
+        audit_action="ORG_DEVICE_APPROVED_REGISTERED",
+        client_ip=request.client.host if request.client else None,
+        reason=payload.reason or "Approved by Organization Security Administrator",
+        device_name=payload.device_name,
+        department=payload.department,
     )
     db.commit()
     db.refresh(row)
 
     serialized = _serialize_enrollment(row)
     await broadcast_security_event_both("ENROLLMENT_APPROVED", serialized, security_events_ws)
-    return {"success": True, "enrollment": serialized, "endpointId": device_uid}
+    await broadcast_security_event_both(
+        "telemetry:endpoint",
+        {
+            "id": dev.device_uid,
+            "endpointId": dev.device_uid,
+            "hostname": dev.hostname,
+            "ipAddress": dev.ip_address,
+            "os": dev.os_name,
+            "osVersion": dev.os_version,
+            "status": dev.status,
+            "heartbeatState": "ONLINE",
+            "healthScore": dev.health_score,
+            "lastHeartbeat": dev.last_heartbeat.isoformat() if dev.last_heartbeat else datetime.now(timezone.utc).isoformat(),
+        },
+        security_events_ws,
+    )
+    return {"success": True, "enrollment": serialized, "endpointId": dev.device_uid}
 
 
 async def _reject_enrollment_row(
@@ -780,7 +977,7 @@ async def reject_endpoint_post(
 async def revoke_endpoint_post(
     payload: RevokeEndpointBody,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     dev = (
@@ -839,7 +1036,7 @@ async def approve_org_enrollment(
     payload: EnrollmentDecisionPayload,
     request: Request,
     x_claim_secret_hint: Optional[str] = Header(default=None),
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return await _approve_enrollment_row(enrollment_uid, payload, request, current_user, db)
@@ -850,7 +1047,7 @@ async def reject_org_enrollment(
     enrollment_uid: str,
     payload: EnrollmentDecisionPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return await _reject_enrollment_row(enrollment_uid, payload, request, current_user, db)
@@ -1090,6 +1287,7 @@ async def request_registered_device_scan_permission(
             target_ip=dev.ip_address,
             requested_scope=scope,
             requesting_admin=current_user.email,
+            endpoint_uid=dev.device_uid,
             ttl_seconds=payload.ttl_seconds,
             ip_address=request.client.host if request.client else None,
         )
@@ -1099,12 +1297,176 @@ async def request_registered_device_scan_permission(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.post("/api/endpoints/{endpoint_id}/universal-scan", dependencies=[Depends(rate_limit(25))])
+async def run_universal_device_security_scan(
+    endpoint_id: str,
+    request: Request,
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Run an immediate universal security audit across ANY authorized connected device (Windows/Linux/WebPair/Mobile/Host)."""
+    dev = db.query(Device).filter(Device.device_uid == endpoint_id).first()
+    if not dev:
+        raise HTTPException(status_code=404, detail=f"Endpoint '{endpoint_id}' not found.")
+    if dev.status == "revoked" or dev.is_authorized is False:
+        raise HTTPException(status_code=403, detail="Cannot scan a revoked or unauthorized device.")
+
+    now = datetime.now(timezone.utc)
+    findings: List[Dict[str, Any]] = []
+    checks_count = 0
+
+    # 1. Inspect open/high alerts and ML/Rule detections associated with this device
+    open_alerts = (
+        db.query(SecurityAlert)
+        .filter(
+            (SecurityAlert.device_id == dev.id)
+            | (SecurityAlert.endpoint_uid == dev.device_uid)
+            | (SecurityAlert.hostname == dev.hostname),
+            SecurityAlert.status.in_(("open", "investigating")),
+        )
+        .order_by(SecurityAlert.detected_at.desc())
+        .limit(40)
+        .all()
+    )
+    checks_count += max(1, len(open_alerts))
+    for al in open_alerts:
+        if al.severity in ("critical", "high") or (al.risk_score or 0) >= 65:
+            findings.append(
+                {
+                    "threatName": al.title or al.event_type,
+                    "filePath": al.file_path or al.process_name or dev.hostname,
+                    "severity": al.severity.upper(),
+                    "engine": al.source or "APT-Detection-Engine",
+                    "description": (al.description or "")[:220],
+                }
+            )
+
+    detections = (
+        db.query(Detection)
+        .filter((Detection.device_id == dev.id) | (Detection.endpoint_uid == dev.device_uid) | (Detection.hostname == dev.hostname))
+        .order_by(Detection.detected_at.desc())
+        .limit(25)
+        .all()
+    )
+    checks_count += len(detections)
+    for det in detections:
+        if det.risk_score >= 65 and not any(f["threatName"] == det.threat_category for f in findings):
+            findings.append(
+                {
+                    "threatName": det.threat_category,
+                    "filePath": dev.hostname,
+                    "severity": det.severity.upper(),
+                    "engine": det.engine_type,
+                    "description": (det.explanation or "")[:220],
+                }
+            )
+
+    # 2. Check Threat Intelligence reputation for all recorded IPs of the device
+    candidate_ips = []
+    for raw_ip in [dev.ip_address, dev.lan_ip, dev.vpn_ip, *(dev.ip_addresses or [])]:
+        if raw_ip and raw_ip.strip() and raw_ip.strip() not in candidate_ips and not raw_ip.startswith(("127.", "0.0.0.0")):
+            candidate_ips.append(raw_ip.strip())
+    for ip_val in candidate_ips[:5]:
+        checks_count += 1
+        try:
+            ti = analyze_indicator(db, "ip", ip_val, actor_uid=current_user.email)
+            rep = str(ti.get("reputation") or "").lower()
+            if rep in ("malicious", "suspicious"):
+                findings.append(
+                    {
+                        "threatName": f"Suspicious IP Reputation ({ip_val})",
+                        "filePath": ip_val,
+                        "severity": "HIGH" if rep == "malicious" else "MEDIUM",
+                        "engine": "Threat-Intelligence",
+                        "description": str(ti.get("threatContext") or f"TI marked {ip_val} as {rep}"),
+                    }
+                )
+        except Exception:
+            pass
+
+    # 3. If scanning the local SOC runtime host, inspect live OS processes & network sockets directly
+    is_local_host = dev.device_uid.startswith("dev_host_") or dev.hostname.lower() == socket.gethostname().lower()
+    if is_local_host:
+        try:
+            metrics = collect_system_metrics()
+            procs = collect_running_processes(limit=60)
+            conns = collect_network_connections(limit=60)
+            checks_count += len(procs) + len(conns)
+            dev.cpu_usage = float(metrics.get("cpuPercent", dev.cpu_usage))
+            dev.ram_usage = float(metrics.get("ramPercent", dev.ram_usage))
+            dev.disk_usage = float(metrics.get("diskPercent", dev.disk_usage))
+            dev.last_heartbeat = now
+            for item in inspect_suspicious_host_activity(procs, conns):
+                findings.append(
+                    {
+                        "threatName": item.get("action") or "HOST_SUSPICIOUS_ACTIVITY",
+                        "filePath": item.get("processName") or item.get("destIp") or dev.hostname,
+                        "severity": str(item.get("severity") or "MEDIUM").upper(),
+                        "engine": "Runtime-Host-Scanner",
+                        "description": str(item.get("summary") or "")[:220],
+                    }
+                )
+        except Exception:
+            pass
+
+    final_status = "threat_detected" if findings else "completed_clean"
+    scan_uid = f"uscan_{secrets.token_hex(6)}"
+    job = SecurityScanJob(
+        scan_uid=scan_uid,
+        scan_type="endpoint",
+        target_identifier=dev.ip_address,
+        target_path=f"UNIVERSAL_AUDIT:{dev.hostname}",
+        endpoint_uid=dev.device_uid,
+        av_engine="universal-audit",
+        status=final_status,
+        progress_pct=100,
+        files_scanned=checks_count,
+        files_total=checks_count,
+        threats_found=len(findings),
+        findings_json=findings[:20],
+        requested_by=current_user.email,
+        started_at=now,
+        completed_at=now,
+    )
+    db.add(job)
+    record_audit_log(
+        db,
+        actor_user_id=current_user.id,
+        actor_name=current_user.full_name,
+        actor_role=current_user.role.name if current_user.role else "Admin",
+        action="UNIVERSAL_DEVICE_SCAN_COMPLETED",
+        target_type="endpoint",
+        target_id=dev.device_uid,
+        details=f"Universal security scan on {dev.hostname} ({dev.ip_address}): checked={checks_count}, threats={len(findings)}, status={final_status}.",
+        ip_address=request.client.host if request.client else None,
+    )
+    db.commit()
+    db.refresh(job)
+
+    scan_payload = {
+        "scanUid": job.scan_uid,
+        "scanType": job.scan_type,
+        "endpointId": job.endpoint_uid,
+        "targetIdentifier": job.target_identifier,
+        "avEngine": job.av_engine,
+        "status": job.status,
+        "progressPct": job.progress_pct,
+        "filesScanned": job.files_scanned,
+        "threatsFound": job.threats_found,
+        "findings": job.findings_json or [],
+        "startedAt": job.started_at.isoformat() if job.started_at else None,
+        "completedAt": job.completed_at.isoformat() if job.completed_at else None,
+    }
+    await broadcast_security_event_both("SCAN_PROGRESS", scan_payload, security_events_ws)
+    return {"success": True, "scan": scan_payload}
+
+
 @router.patch("/api/endpoints/{endpoint_id}/permissions")
 async def update_endpoint_monitoring_permissions(
     endpoint_id: str,
     payload: UpdateEndpointPermissionsPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     dev = (

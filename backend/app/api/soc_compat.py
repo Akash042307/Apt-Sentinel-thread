@@ -299,36 +299,39 @@ def telemetry_state(
             det_q = det_q.filter((Detection.endpoint_uid == endpoint_id) | (Detection.hostname == endpoint_id))
 
     alerts = alert_q.order_by(SecurityAlert.detected_at.desc()).limit(150).all()
+    rule_detections = [
+        {
+            "id": d.detection_uid,
+            "ruleId": d.rule_id,
+            "eventId": d.event_uid,
+            "endpointId": d.endpoint_uid or f"dev_{d.hostname}",
+            "hostname": d.hostname,
+            "sourceIp": d.source_ip,
+            "destIp": d.dest_ip,
+            "engineType": d.engine_type,
+            "threatCategory": d.threat_category,
+            "riskScore": d.risk_score,
+            "severity": d.severity,
+            "confidence": round(d.confidence / 100.0, 2) if d.confidence > 1 else d.confidence,
+            "evidence": d.evidence or {},
+            "explanation": d.explanation,
+            "recommendedAction": d.recommended_action,
+            "mitreTactic": d.mitre_tactic,
+            "mitreTechniqueId": d.mitre_technique_id,
+            "mitreTechniqueName": d.mitre_technique_name,
+            "isDemo": d.is_demo,
+            "detectedAtIso": d.detected_at.isoformat(),
+            "orgId": "apt-sentinel",
+            "createdBy": "detection-engine",
+        }
+        for d in det_q.order_by(Detection.detected_at.desc()).limit(100).all()
+    ]
     if endpoint_id and endpoint_id != "all":
-        detections = [
-            {
-                "id": d.detection_uid,
-                "ruleId": d.rule_id,
-                "eventId": d.event_uid,
-                "endpointId": d.endpoint_uid or f"dev_{d.hostname}",
-                "hostname": d.hostname,
-                "sourceIp": d.source_ip,
-                "destIp": d.dest_ip,
-                "engineType": d.engine_type,
-                "threatCategory": d.threat_category,
-                "riskScore": d.risk_score,
-                "severity": d.severity,
-                "confidence": round(d.confidence / 100.0, 2) if d.confidence > 1 else d.confidence,
-                "evidence": d.evidence or {},
-                "explanation": d.explanation,
-                "recommendedAction": d.recommended_action,
-                "mitreTactic": d.mitre_tactic,
-                "mitreTechniqueId": d.mitre_technique_id,
-                "mitreTechniqueName": d.mitre_technique_name,
-                "isDemo": d.is_demo,
-                "detectedAtIso": d.detected_at.isoformat(),
-                "orgId": "apt-sentinel",
-                "createdBy": "detection-engine",
-            }
-            for d in det_q.order_by(Detection.detected_at.desc()).limit(100).all()
-        ]
+        detections = rule_detections
     else:
-        detections = _serialize_ml_detections(db, 100)
+        seen_ids = {item["id"] for item in rule_detections}
+        ml_dets = [item for item in _serialize_ml_detections(db, 100) if item["id"] not in seen_ids]
+        detections = (rule_detections + ml_dets)[:120]
     invs = db.query(AptInvestigation).order_by(AptInvestigation.created_at.desc()).limit(50).all()
     if endpoint_id and endpoint_id != "all":
         target_dev = next((d for d in devices if d.device_uid == endpoint_id or d.hostname == endpoint_id), None)

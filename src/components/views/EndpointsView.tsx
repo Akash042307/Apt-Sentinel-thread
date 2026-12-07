@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { Activity, Check, Copy, RefreshCw, Search, Server, ShieldAlert, Terminal } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
 import { getBackendOrigin } from '../../lib/http.ts';
-import { MultiEndpointMonitoringPanel } from './MultiEndpointMonitoringPanel.tsx';
 import { OrganizationEnrollmentPanel } from './OrganizationEnrollmentPanel.tsx';
 import type { HostScanResult, WazuhSyncResult } from '../../App.tsx';
 import type { DetectionRecord, EndpointRecord, IncidentRecord, SecurityEventRecord, UserRole } from '../../types/soc.ts';
@@ -124,7 +123,7 @@ export function EndpointsView({
   const [ipError, setIpError] = useState<string | null>(null);
   const [investigatingIp, setInvestigatingIp] = useState(false);
 
-  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator'].includes(userRole);
+  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'Security Analyst'].includes(userRole);
   const canCreate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
   const selected = endpoints.find((e) => e.id === selectedId) || endpoints[0] || null;
 
@@ -768,8 +767,6 @@ NET START WazuhSvc`;
           </div>
         </div>
       )}
-
-      <MultiEndpointMonitoringPanel userRole={userRole} />
     </div>
   );
 }

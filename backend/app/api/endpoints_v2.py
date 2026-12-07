@@ -8,7 +8,7 @@ import secrets
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
@@ -99,7 +99,7 @@ class TelemetryEventItem(BaseModel):
     event_id: Optional[str] = Field(default=None, max_length=128)
     timestamp: Optional[str] = Field(default=None, max_length=64)
     event_type: str = Field(min_length=1, max_length=64)
-    category: str = Field(min_length=1, max_length=64)
+    category: str = Field(default="process", min_length=1, max_length=64)
     severity: str = Field(default="info", pattern="^(critical|high|medium|low|info|CRITICAL|HIGH|MEDIUM|LOW|INFO)$")
     source: str = Field(default="Endpoint", max_length=64)
     title: Optional[str] = None
@@ -121,6 +121,34 @@ class TelemetryEventItem(BaseModel):
     hash_after: Optional[str] = None
     mitre_technique: Optional[str] = None
     raw_data: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("description") and out.get("summary"):
+            out["description"] = out["summary"]
+        if not out.get("timestamp") and out.get("observed_at"):
+            out["timestamp"] = out["observed_at"]
+        if out.get("process_id") is None and out.get("pid") is not None:
+            out["process_id"] = out["pid"]
+        if not out.get("destination_ip") and out.get("dest_ip"):
+            out["destination_ip"] = out["dest_ip"]
+        if out.get("destination_port") is None and out.get("dest_port") is not None:
+            out["destination_port"] = out["dest_port"]
+        if "category" not in out:
+            et = str(out.get("event_type") or "").lower()
+            if "net" in et or out.get("destination_ip"):
+                out["category"] = "network"
+            elif "auth" in et or "login" in et:
+                out["category"] = "authentication"
+            elif "usb" in et:
+                out["category"] = "usb"
+            else:
+                out["category"] = "process"
+        return out
 
 
 class TelemetryEventsBatchRequest(BaseModel):

@@ -59,6 +59,19 @@ def _serialize_user(user: User) -> UserProfileResponse:
     )
 
 
+def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
+    proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    is_https = proto == "https"
+    response.set_cookie(
+        key="apt_sentinel_token",
+        value=token,
+        httponly=True,
+        samesite="none" if is_https else "lax",
+        secure=is_https,
+        max_age=60 * 60 * 8,
+    )
+
+
 def _client_ip(request: Request) -> str:
     forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
     if forwarded:
@@ -127,13 +140,7 @@ def register(
         ip_address=ip_addr,
     )
 
-    response.set_cookie(
-        key="apt_sentinel_token",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 8,
-    )
+    _set_auth_cookie(response, request, token)
 
     return AuthTokenResponse(access_token=token, expires_at=expires_at, user=_serialize_user(user))
 
@@ -272,13 +279,7 @@ def login(
         ip_address=ip_addr,
     )
 
-    response.set_cookie(
-        key="apt_sentinel_token",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 8,
-    )
+    _set_auth_cookie(response, request, token)
 
     return AuthTokenResponse(access_token=token, expires_at=expires_at, user=_serialize_user(user))
 
@@ -380,13 +381,7 @@ def firebase_login(
         ip_address=ip_addr,
     )
 
-    response.set_cookie(
-        key="apt_sentinel_token",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 8,
-    )
+    _set_auth_cookie(response, request, token)
 
     return AuthTokenResponse(access_token=token, expires_at=expires_at, user=_serialize_user(user))
 

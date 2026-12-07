@@ -74,6 +74,7 @@ def ensure_schema_columns() -> None:
             ("vpn_ip", "VARCHAR(64)"),
             ("connection_mode", "VARCHAR(16) NOT NULL DEFAULT 'LAN'"),
             ("consent_status", "VARCHAR(32) NOT NULL DEFAULT 'PENDING'"),
+            ("auto_connect_on_accept", "BOOLEAN NOT NULL DEFAULT 0" if is_sqlite else "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("monitoring_permissions", f"{json_type} NOT NULL DEFAULT '{{}}'"),
             ("tenant_id", "INTEGER NOT NULL DEFAULT 1"),
         ],

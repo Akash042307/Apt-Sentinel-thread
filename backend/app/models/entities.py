@@ -923,6 +923,7 @@ class DeviceEnrollmentRequest(Base, TimestampMixin):
     agent_version: Mapped[str] = mapped_column(String(64), default="APT-Sentinel-Agent-2.0", nullable=False)
     user_consented: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     consent_status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False)
+    auto_connect_on_accept: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     monitoring_permissions: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     tenant_id: Mapped[int] = mapped_column(Integer, default=1, nullable=False, index=True)
     claim_secret_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
