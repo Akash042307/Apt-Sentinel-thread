@@ -71,7 +71,7 @@ export function Sidebar({
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <div className="w-8 h-8 rounded-md bg-[#04BF55] border border-[#12DB69]/60 flex items-center justify-center overflow-hidden shrink-0 shadow-sm shadow-[#04BF55]/25">
             <img
-              src="/assets/aistudio/Spy_agent_hacker_icon_isolated_on_white_background__4ea63ee7.jpg"
+              src={`${import.meta.env.BASE_URL}assets/aistudio/Spy_agent_hacker_icon_isolated_on_white_background__4ea63ee7.jpg`}
               alt="Logo"
               className="w-6 h-6 object-contain mix-blend-multiply"
             />

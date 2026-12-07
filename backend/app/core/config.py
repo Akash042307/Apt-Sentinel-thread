@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0", alias="API_HOST")
     port: int = Field(default=8000, alias="API_PORT")
     cors_origins_raw: str = Field(
-        default="http://localhost:3000,http://localhost:5173,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000",
+        default="http://localhost:3000,http://localhost:5173,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,https://akash042307.github.io",
         alias="CORS_ORIGINS",
     )
 

@@ -337,7 +337,7 @@ export function LoginScreen({
           className="relative overflow-hidden px-5 pt-4 pb-3 sm:px-7 sm:pt-5 sm:pb-4 border-b border-[#04BF55]/25 bg-[#06110A]"
           style={{
             backgroundImage:
-              'radial-gradient(circle at 50% 52%, rgba(4, 11, 6, 0.35) 0%, rgba(4, 11, 6, 0.72) 72%, rgba(6, 17, 10, 0.92) 100%), url(/assets/aistudio/Download_cyber_hacker_attack_background__skull_vector_for_free_b4a76387.jpg)',
+              `radial-gradient(circle at 50% 52%, rgba(4, 11, 6, 0.35) 0%, rgba(4, 11, 6, 0.72) 72%, rgba(6, 17, 10, 0.92) 100%), url(${import.meta.env.BASE_URL}assets/aistudio/Download_cyber_hacker_attack_background__skull_vector_for_free_b4a76387.jpg)`,
             backgroundSize: 'cover',
             backgroundPosition: 'center center',
             backgroundRepeat: 'no-repeat',
@@ -349,7 +349,7 @@ export function LoginScreen({
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-md bg-[#04BF55] border border-[#12DB69]/60 flex items-center justify-center overflow-hidden shrink-0 shadow-sm shadow-[#04BF55]/30">
                 <img
-                  src="/assets/aistudio/Spy_agent_hacker_icon_isolated_on_white_background__4ea63ee7.jpg"
+                  src={`${import.meta.env.BASE_URL}assets/aistudio/Spy_agent_hacker_icon_isolated_on_white_background__4ea63ee7.jpg`}
                   alt="APT Sentinel Logo"
                   className="w-6 h-6 object-contain mix-blend-multiply"
                 />
