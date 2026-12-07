@@ -122,16 +122,6 @@ function mergeById<T extends { id: string }>(primary: T[], secondary: T[], limit
   return Array.from(map.values()).slice(0, limit);
 }
 
-export interface EnrolledComputerInfo {
-  endpointId: string;
-  hostname: string;
-  token: string;
-  serverUrl: string;
-  downloadUrl: string;
-  linuxMacCommand: string;
-  windowsCommand: string;
-}
-
 export interface HostScanResult {
   endpoint: EndpointRecord;
   snapshot: {
@@ -1094,40 +1084,6 @@ function SocWorkspace() {
     }
   };
 
-  const handleEnrollComputer = async (targetHostname: string): Promise<EnrolledComputerInfo> => {
-    if (!currentUser) throw new Error('Authentication required.');
-    setBannerError(null);
-    const { data } = await api.post('/api/devices/register', {
-      hostname: targetHostname || 'win11-workstation',
-      os_name: 'Windows',
-      os_version: 'Windows 11',
-    });
-    const endpointId = data.device?.id || targetHostname;
-    const token = data.agentToken || '';
-    const origin = getBackendOrigin();
-    const downloadUrl = `${origin}/api/agent/download?device_uid=${encodeURIComponent(endpointId)}&agent=monitor&token=${encodeURIComponent(token)}`;
-    if (currentUser.role !== 'Read-Only Viewer') {
-      await recordAuditLog({
-        actorUid: currentUser.uid,
-        actorName: currentUser.displayName,
-        actorRole: currentUser.role,
-        action: 'AGENT_TOKEN_ISSUED',
-        targetType: 'endpoint',
-        targetId: endpointId,
-        details: `Generated Windows/OS sensor enrollment package for "${targetHostname}".`,
-      });
-    }
-    return {
-      endpointId,
-      hostname: data.device?.hostname || targetHostname,
-      token,
-      serverUrl: origin,
-      downloadUrl,
-      linuxMacCommand: `curl -sSL "${downloadUrl}" -o windows_monitor_agent.py && python3 windows_monitor_agent.py --server "${origin}" --endpoint-id "${endpointId}" --token "${token}"`,
-      windowsCommand: `Invoke-WebRequest -Uri "${downloadUrl}" -OutFile windows_monitor_agent.py; python windows_monitor_agent.py --server "${origin}" --endpoint-id "${endpointId}" --token "${token}"`,
-    };
-  };
-
   const handleScanRuntimeHost = async (): Promise<HostScanResult> => {
     if (!currentUser) throw new Error('Authentication required.');
     setBusyAction(true);
@@ -1478,22 +1434,8 @@ function SocWorkspace() {
               detections={detections}
               incidents={incidents}
               userRole={currentUser.role}
-              onEnrollComputer={handleEnrollComputer}
               onScanRuntimeHost={handleScanRuntimeHost}
               onSyncWazuhAgents={handleSyncWazuhAgents}
-              onRegisterEndpoint={async (ep) => {
-                const { data } = await api.post('/api/devices/register', {
-                  hostname: ep.hostname,
-                  ip_address: ep.ipAddress,
-                  ip_addresses: ep.ipAddresses || [ep.ipAddress],
-                  os_name: ep.os,
-                  os_version: ep.osVersion,
-                  wazuh_agent_id: ep.wazuhAgentId,
-                });
-                if (data.device) {
-                  setSrvEndpoints((prev) => [data.device, ...prev]);
-                }
-              }}
               onChangeEndpointStatus={async (epId, status) => {
                 await api.patch(`/api/devices/${encodeURIComponent(epId)}/status`, { status });
                 setSrvEndpoints((prev) =>

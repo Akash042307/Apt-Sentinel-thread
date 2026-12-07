@@ -48,6 +48,13 @@ interface OrgDeviceRow {
   hostname: string;
   department: string;
   ipAddress: string;
+  lanIp?: string | null;
+  vpnIp?: string | null;
+  ipAddresses?: string[];
+  connectionMode?: string;
+  macAddress?: string | null;
+  hostUsername?: string | null;
+  architecture?: string | null;
   osName?: string;
   osVersion: string;
   agentVersion?: string;
@@ -60,6 +67,8 @@ interface OrgDeviceRow {
   lastHeartbeatSecondsAgo?: number | null;
   cpuUsage: number;
   memUsage: number;
+  diskUsage?: number;
+  uptimeSeconds?: number;
   riskScore: number;
   openAlertsCount: number;
   criticalHighCount: number;
@@ -67,6 +76,34 @@ interface OrgDeviceRow {
   threatStatus: 'CRITICAL_COMPROMISE' | 'SUSPICIOUS_ACTIVITY' | 'WARNING' | 'CLEAN' | string;
   suspiciousReasons: string[];
   lastScanStatus: string;
+  lastScanFiles?: number;
+  lastScanThreats?: number;
+}
+
+interface ScanPermissionItem {
+  requestUid: string;
+  endpointId?: string | null;
+  targetHostname?: string | null;
+  targetIp: string;
+  requestedScope: string[];
+  status: string;
+  requestingAdmin: string;
+  respondedBy?: string | null;
+  createdAt?: string | null;
+}
+
+interface EndpointScanJobItem {
+  scanUid: string;
+  endpointId?: string | null;
+  targetIdentifier: string;
+  avEngine: string;
+  status: string;
+  progressPct: number;
+  filesScanned: number;
+  threatsFound: number;
+  findings: Array<{ threatName?: string; filePath?: string; severity?: string }>;
+  startedAt?: string | null;
+  completedAt?: string | null;
 }
 
 const PERMISSION_LABELS: Array<{ key: string; label: string }> = [
@@ -93,6 +130,9 @@ export function OrganizationEnrollmentPanel({
   const [summary, setSummary] = useState<OrgFleetSummary | null>(null);
   const [devices, setDevices] = useState<OrgDeviceRow[]>([]);
   const [enrollments, setEnrollments] = useState<EnrollmentRequestItem[]>([]);
+  const [permissionRequests, setPermissionRequests] = useState<ScanPermissionItem[]>([]);
+  const [scanJobs, setScanJobs] = useState<EndpointScanJobItem[]>([]);
+  const [selectedDeviceInfo, setSelectedDeviceInfo] = useState<OrgDeviceRow | null>(null);
   const [inviteHost, setInviteHost] = useState('');
   const [inviteIp, setInviteIp] = useState('');
   const [inviteDept, setInviteDept] = useState('Engineering');
@@ -122,11 +162,18 @@ export function OrganizationEnrollmentPanel({
   const loadOrgData = useCallback(async () => {
     try {
       const [sumRes, enrRes] = await Promise.all([
-        safeFetchJson<{ summary: OrgFleetSummary; devices: OrgDeviceRow[] }>('/api/endpoints/organization/summary'),
+        safeFetchJson<{
+          summary: OrgFleetSummary;
+          devices: OrgDeviceRow[];
+          permissionRequests?: ScanPermissionItem[];
+          scanJobs?: EndpointScanJobItem[];
+        }>('/api/endpoints/organization/summary'),
         safeFetchJson<{ enrollments: EnrollmentRequestItem[] }>('/api/endpoints/enrollment-requests'),
       ]);
       setSummary(sumRes.summary);
       setDevices(sumRes.devices || []);
+      setPermissionRequests(sumRes.permissionRequests || []);
+      setScanJobs(sumRes.scanJobs || []);
       setEnrollments(enrRes.enrollments || []);
     } catch {
       // handled cleanly
@@ -152,7 +199,7 @@ export function OrganizationEnrollmentPanel({
         company?: { companyName: string; tenantUid: string };
         agentCommand: string;
         linuxAgentCommand?: string;
-      }>('/api/endpoints/pre-register/invite', {
+      }>('/api/endpoints/pairing-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -239,10 +286,34 @@ export function OrganizationEnrollmentPanel({
         },
       );
       setNotice(
-        `Scan permission request (${res.permissionRequest.requestUid}) sent to ${dev.hostname} (${dev.ipAddress}). User must click Allow on popup before scan executes.`,
+        `Scan permission request (${res.permissionRequest.requestUid}) sent to ${dev.hostname} (${dev.ipAddress}). Once device owner clicks Allow, click "Run Authorized Scan" below.`,
       );
+      await loadOrgData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send scan permission request.');
+    }
+  };
+
+  const handleStartAuthorizedScan = async (perm: ScanPermissionItem) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await safeFetchJson<{ scan: { scanUid: string; status: string } }>('/api/scans/endpoint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          permission_request_uid: perm.requestUid,
+          target_paths: perm.requestedScope.length ? perm.requestedScope : ['C:\\Users\\Public'],
+          av_engine: 'windows-defender',
+        }),
+      });
+      setNotice(`Authorized security scan ${res.scan.scanUid} queued (${res.scan.status}) for ${perm.targetHostname || perm.targetIp}.`);
+      await loadOrgData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start authorized security scan.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -307,10 +378,10 @@ export function OrganizationEnrollmentPanel({
         <div>
           <h2 className="text-base font-bold text-[#FFFFFF] flex items-center gap-2">
             <Building2 className="w-4 h-4 text-[#04BF55]" />
-            Organization Multi-PC Pre-Registration Permission &amp; Suspicious Activity Center
+            Secure Pairing Enrollment, Device Info &amp; Authorized Security Scanning
           </h2>
           <p className="text-xs text-[#8EB89C] mt-0.5">
-            Step 1: PC/Laptop owner grants consent → Step 2: Admin approves registration → Step 3: Permission-gated scan → Step 4: View device-wise suspicious activity.
+            Step 1: Generate pairing code &amp; run CMD agent → Step 2: Owner consent &amp; Admin approval → Step 3: Live device info &amp; authorized security scanning.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -368,7 +439,7 @@ export function OrganizationEnrollmentPanel({
           <form onSubmit={handleIssueInvite} className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-3">
             <div className="font-semibold text-[#FFFFFF] flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-[#04BF55]" />
-              Step 1: Issue Short-Lived One-Time Enrollment Invite (Windows 10/11 &amp; Linux)
+              Step 1: Generate One-Time Pairing Code (Windows CMD / Linux Auto-IP)
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
@@ -435,13 +506,13 @@ export function OrganizationEnrollmentPanel({
               disabled={!canOperate || busy}
               className="px-3.5 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] font-semibold cursor-pointer"
             >
-              Generate One-Time Invite &amp; Consent Command
+              Generate Pairing Code &amp; CMD Command
             </button>
 
             {issuedCmd && issuedCode && (
               <div className="p-2.5 rounded bg-[#06110A] border border-[#04BF55]/30 space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[#12DB69] font-mono">
-                  <span>Invite Code: {issuedCode}</span>
+                  <span>Pairing Code: {issuedCode}</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -565,13 +636,16 @@ export function OrganizationEnrollmentPanel({
                       <div className="text-[11px] font-mono text-[#12DB69]">{dev.department}</div>
                     </td>
                     <td className="py-2 px-3 font-mono">
-                      <div className="text-[#EBF5EE]">{dev.ipAddress}</div>
-                      <div className="text-[11px] text-[#8EB89C]">{dev.osVersion}</div>
-                      <div className="text-[10px] text-[#38BDF8]">{dev.agentVersion || 'APT-Sentinel-Agent'}</div>
+                      <div className="text-[#EBF5EE]">{dev.ipAddress} ({dev.connectionMode || 'LAN'})</div>
+                      {dev.macAddress && <div className="text-[10px] text-[#8EB89C]">MAC: {dev.macAddress}</div>}
+                      <div className="text-[11px] text-[#8EB89C]">{dev.osVersion}{dev.architecture ? ` · ${dev.architecture}` : ''}</div>
+                      <div className="text-[10px] text-[#38BDF8]">
+                        {dev.hostUsername ? `${dev.hostUsername} · ` : ''}{dev.agentVersion || 'APT-Sentinel-Agent'}
+                      </div>
                     </td>
                     <td className="py-2 px-3 font-mono">
                       <div className={dev.heartbeatState === 'ONLINE' ? 'text-[#12DB69] font-bold' : 'text-[#FF8A8A]'}>
-                        {dev.heartbeatState} · CPU {dev.cpuUsage}% / RAM {dev.memUsage}%
+                        {dev.heartbeatState} · CPU {dev.cpuUsage}% / RAM {dev.memUsage}% / Disk {dev.diskUsage ?? 0}%
                       </div>
                       <div className="text-[10px] text-[#8EB89C]">
                         Enrolled: {dev.enrolledAt ? new Date(dev.enrolledAt).toLocaleDateString() : '—'}
@@ -647,10 +721,13 @@ export function OrganizationEnrollmentPanel({
                       )}
                       <button
                         type="button"
-                        onClick={() => onSelectEndpoint(dev.endpointId)}
+                        onClick={() => {
+                          setSelectedDeviceInfo(dev);
+                          onSelectEndpoint(dev.endpointId);
+                        }}
                         className="px-2.5 py-1 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold cursor-pointer"
                       >
-                        Details
+                        Device Info
                       </button>
                     </td>
                   </tr>
@@ -661,6 +738,97 @@ export function OrganizationEnrollmentPanel({
           </table>
         </div>
       </div>
+
+      {selectedDeviceInfo && (
+        <div className="p-4 rounded bg-[#0D2215] border border-[#04BF55]/45 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <div className="font-bold text-[#FFFFFF]">
+              Full Device Info — {selectedDeviceInfo.deviceName || selectedDeviceInfo.hostname} ({selectedDeviceInfo.endpointId})
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedDeviceInfo(null)}
+              className="px-2 py-0.5 rounded bg-[#06110A] border border-[#04BF55]/30 text-[#8EB89C]"
+            >
+              Close
+            </button>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono">
+            <div className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20">
+              <div className="text-[10px] text-[#8EB89C]">Primary / LAN / VPN IP</div>
+              <div className="text-[#EBF5EE] font-semibold mt-0.5">{selectedDeviceInfo.ipAddress}</div>
+              <div className="text-[10px] text-[#12DB69]">
+                LAN: {selectedDeviceInfo.lanIp || '—'}{selectedDeviceInfo.vpnIp ? ` · VPN: ${selectedDeviceInfo.vpnIp}` : ''}
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20">
+              <div className="text-[10px] text-[#8EB89C]">MAC &amp; Host User</div>
+              <div className="text-[#EBF5EE] font-semibold mt-0.5">{selectedDeviceInfo.macAddress || 'Auto-detecting'}</div>
+              <div className="text-[10px] text-[#8EB89C]">User: {selectedDeviceInfo.hostUsername || 'N/A'}</div>
+            </div>
+            <div className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20">
+              <div className="text-[10px] text-[#8EB89C]">OS &amp; Architecture</div>
+              <div className="text-[#EBF5EE] font-semibold mt-0.5">{selectedDeviceInfo.osVersion}</div>
+              <div className="text-[10px] text-[#8EB89C]">Arch: {selectedDeviceInfo.architecture || 'AMD64'}</div>
+            </div>
+            <div className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20">
+              <div className="text-[10px] text-[#8EB89C]">Live Telemetry</div>
+              <div className="text-[#12DB69] font-semibold mt-0.5">
+                CPU {selectedDeviceInfo.cpuUsage}% · RAM {selectedDeviceInfo.memUsage}% · Disk {selectedDeviceInfo.diskUsage ?? 0}%
+              </div>
+              <div className="text-[10px] text-[#8EB89C]">
+                Last Scan: {selectedDeviceInfo.lastScanStatus} ({selectedDeviceInfo.lastScanFiles ?? 0} files / {selectedDeviceInfo.lastScanThreats ?? 0} threats)
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(permissionRequests.length > 0 || scanJobs.length > 0) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-2">
+            <div className="font-semibold text-[#FFFFFF]">Authorized Scan Permissions ({permissionRequests.length})</div>
+            {permissionRequests.slice(0, 6).map((perm) => (
+              <div key={perm.requestUid} className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20 flex flex-wrap items-center justify-between gap-2 font-mono">
+                <div>
+                  <div className="text-[#FFFFFF] font-semibold">{perm.targetHostname || perm.targetIp} ({perm.targetIp})</div>
+                  <div className="text-[10px] text-[#8EB89C]">Scope: {perm.requestedScope.join(', ')} · Status: <span className={perm.status === 'ALLOWED' ? 'text-[#12DB69] font-bold' : perm.status === 'DENIED' ? 'text-[#FF8A8A]' : 'text-[#FDE047]'}>{perm.status}</span></div>
+                </div>
+                {canOperate && perm.status === 'ALLOWED' && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStartAuthorizedScan(perm)}
+                    className="px-2.5 py-1 rounded bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF] font-semibold cursor-pointer"
+                  >
+                    Run Authorized Scan
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="p-4 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 space-y-2">
+            <div className="font-semibold text-[#FFFFFF]">Authorized Security Scan Jobs ({scanJobs.length})</div>
+            {scanJobs.length === 0 ? (
+              <div className="text-[#8EB89C] font-mono py-2">No authorized endpoint scans queued yet. Click "Scan" on an online device above.</div>
+            ) : (
+              scanJobs.slice(0, 6).map((job) => (
+                <div key={job.scanUid} className="p-2.5 rounded bg-[#09180F] border border-[#04BF55]/20 font-mono space-y-0.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#FFFFFF] font-semibold">{job.targetIdentifier} ({job.avEngine})</span>
+                    <span className={job.status === 'threat_detected' ? 'text-[#FF8A8A] font-bold' : job.status === 'completed_clean' ? 'text-[#12DB69] font-bold' : 'text-[#FDE047]'}>
+                      {job.status} ({job.progressPct}%)
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-[#8EB89C]">
+                    Files Scanned: {job.filesScanned} · Threats Found: {job.threatsFound}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {editingPermsDevice && (
         <div className="p-4 rounded bg-[#0D2215] border border-[#38BDF8]/40 space-y-3 text-xs">

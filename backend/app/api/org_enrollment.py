@@ -22,6 +22,7 @@ from ..models.entities import (
     Detection,
     Device,
     DeviceEnrollmentRequest,
+    EndpointPermissionRequest,
     SecurityAlert,
     SecurityScanJob,
     Tenant,
@@ -306,6 +307,7 @@ async def create_org_enrollment_invite(
 
 
 @router.post("/api/endpoints/enroll-code", dependencies=[Depends(rate_limit(30))])
+@router.post("/api/endpoints/pairing-code", dependencies=[Depends(rate_limit(30))])
 async def create_endpoint_enrollment_code(
     payload: InviteEnrollmentPayload,
     request: Request,
@@ -975,6 +977,13 @@ def get_organization_fleet_summary(
                 "hostname": dev.hostname,
                 "department": dept,
                 "ipAddress": dev.ip_address,
+                "lanIp": getattr(dev, "lan_ip", None) or dev.ip_address,
+                "vpnIp": getattr(dev, "vpn_ip", None),
+                "ipAddresses": dev.ip_addresses or ([dev.ip_address] if dev.ip_address else []),
+                "connectionMode": getattr(dev, "connection_mode", None) or "LAN",
+                "macAddress": dev.mac_address,
+                "hostUsername": dev.host_username,
+                "architecture": dev.architecture,
                 "osName": dev.os_name,
                 "osVersion": dev.os_version or dev.os_name,
                 "agentVersion": dev.agent_version,
@@ -987,6 +996,8 @@ def get_organization_fleet_summary(
                 "lastHeartbeatSecondsAgo": secs_ago,
                 "cpuUsage": round(dev.cpu_usage or 0.0, 1),
                 "memUsage": round(dev.ram_usage or 0.0, 1),
+                "diskUsage": round(dev.disk_usage or 0.0, 1),
+                "uptimeSeconds": round(dev.uptime_seconds or 0.0, 1),
                 "riskScore": max_risk,
                 "openAlertsCount": len(open_alerts),
                 "criticalHighCount": len(critical_high),
@@ -995,8 +1006,24 @@ def get_organization_fleet_summary(
                 "suspiciousReasons": reasons[:3],
                 "lastScanStatus": latest_scan.status if latest_scan else "not_scanned",
                 "lastScanAt": latest_scan.started_at.isoformat() if latest_scan and latest_scan.started_at else None,
+                "lastScanFiles": latest_scan.files_scanned if latest_scan else 0,
+                "lastScanThreats": latest_scan.threats_found if latest_scan else 0,
             }
         )
+
+    recent_perms = (
+        db.query(EndpointPermissionRequest)
+        .order_by(EndpointPermissionRequest.created_at.desc())
+        .limit(25)
+        .all()
+    )
+    recent_scans = (
+        db.query(SecurityScanJob)
+        .filter(SecurityScanJob.scan_type == "endpoint")
+        .order_by(SecurityScanJob.started_at.desc())
+        .limit(20)
+        .all()
+    )
 
     return {
         "success": True,
@@ -1008,6 +1035,36 @@ def get_organization_fleet_summary(
             "pendingApprovals": pending_enrollments,
         },
         "devices": device_rows,
+        "permissionRequests": [
+            {
+                "requestUid": p.request_uid,
+                "endpointId": p.endpoint_uid,
+                "targetHostname": p.target_hostname,
+                "targetIp": p.target_ip,
+                "requestedScope": p.requested_scope or [],
+                "status": p.status,
+                "requestingAdmin": p.requesting_admin,
+                "respondedBy": p.responded_by,
+                "createdAt": p.created_at.isoformat() if p.created_at else None,
+            }
+            for p in recent_perms
+        ],
+        "scanJobs": [
+            {
+                "scanUid": j.scan_uid,
+                "endpointId": j.endpoint_uid,
+                "targetIdentifier": j.target_identifier,
+                "avEngine": j.av_engine,
+                "status": j.status,
+                "progressPct": j.progress_pct,
+                "filesScanned": j.files_scanned,
+                "threatsFound": j.threats_found,
+                "findings": j.findings_json or [],
+                "startedAt": j.started_at.isoformat() if j.started_at else None,
+                "completedAt": j.completed_at.isoformat() if j.completed_at else None,
+            }
+            for j in recent_scans
+        ],
     }
 
 

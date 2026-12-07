@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Activity, Check, Copy, Download, Laptop, Plus, RefreshCw, Search, Server, ShieldAlert, Terminal } from 'lucide-react';
+import { Activity, Check, Copy, RefreshCw, Search, Server, ShieldAlert, Terminal } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
 import { getBackendOrigin } from '../../lib/http.ts';
 import { MultiEndpointMonitoringPanel } from './MultiEndpointMonitoringPanel.tsx';
 import { OrganizationEnrollmentPanel } from './OrganizationEnrollmentPanel.tsx';
-import type { EnrolledComputerInfo, HostScanResult, WazuhSyncResult } from '../../App.tsx';
+import type { HostScanResult, WazuhSyncResult } from '../../App.tsx';
 import type { DetectionRecord, EndpointRecord, IncidentRecord, SecurityEventRecord, UserRole } from '../../types/soc.ts';
 
 interface EndpointDetailResponse {
@@ -82,17 +82,8 @@ interface EndpointsViewProps {
   detections: DetectionRecord[];
   incidents: IncidentRecord[];
   userRole: UserRole;
-  onEnrollComputer: (hostname: string) => Promise<EnrolledComputerInfo>;
   onScanRuntimeHost: () => Promise<HostScanResult>;
   onSyncWazuhAgents: (params: { baseUrl?: string; username?: string; password?: string }) => Promise<WazuhSyncResult>;
-  onRegisterEndpoint: (ep: {
-    hostname: string;
-    ipAddress: string;
-    ipAddresses?: string[];
-    os: 'Linux' | 'Windows' | 'macOS';
-    osVersion: string;
-    wazuhAgentId: string;
-  }) => Promise<void>;
   onChangeEndpointStatus: (endpointId: string, status: EndpointRecord['status']) => Promise<void>;
   onRemoveEndpoint?: (endpointId: string) => Promise<void>;
 }
@@ -103,25 +94,15 @@ export function EndpointsView({
   detections,
   incidents,
   userRole,
-  onEnrollComputer,
   onScanRuntimeHost,
   onSyncWazuhAgents,
-  onRegisterEndpoint,
   onChangeEndpointStatus,
   onRemoveEndpoint,
 }: EndpointsViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(endpoints[0]?.id || null);
-  const [showAdd, setShowAdd] = useState(false);
   const [showSetup, setShowSetup] = useState(false);
-  const [showConnectComputer, setShowConnectComputer] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingIsolation, setPendingIsolation] = useState<EndpointRecord | null>(null);
-
-  // Real Computer Sensor Enrollment state
-  const [sensorHostname, setSensorHostname] = useState('');
-  const [enrolling, setEnrolling] = useState(false);
-  const [enrolledInfo, setEnrolledInfo] = useState<EnrolledComputerInfo | null>(null);
-  const [enrollError, setEnrollError] = useState<string | null>(null);
 
   // Live Runtime Host Scan state
   const [scanningHost, setScanningHost] = useState(false);
@@ -134,12 +115,6 @@ export function EndpointsView({
   const [syncingWazuh, setSyncingWazuh] = useState(false);
   const [wazuhSyncStatus, setWazuhSyncStatus] = useState<string | null>(null);
 
-  const [hostname, setHostname] = useState('');
-  const [ipAddress, setIpAddress] = useState('');
-  const [os, setOs] = useState<'Linux' | 'Windows' | 'macOS'>('Linux');
-  const [osVersion, setOsVersion] = useState('Ubuntu 24.04 LTS');
-  const [wazuhAgentId, setWazuhAgentId] = useState('010');
-
   // Database-backed Endpoint Detail & Unmanaged IP Investigation state
   const [endpointDetail, setEndpointDetail] = useState<EndpointDetailResponse | null>(null);
   const [pipelineStats, setPipelineStats] = useState<TelemetryPipelineStats | null>(null);
@@ -149,8 +124,8 @@ export function EndpointsView({
   const [ipError, setIpError] = useState<string | null>(null);
   const [investigatingIp, setInvestigatingIp] = useState(false);
 
-  const isAdmin = userRole === 'Super Administrator' || userRole === 'Security Administrator';
-  const canCreate = userRole !== 'Read-Only Viewer';
+  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator'].includes(userRole);
+  const canCreate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
   const selected = endpoints.find((e) => e.id === selectedId) || endpoints[0] || null;
 
   useEffect(() => {
@@ -242,20 +217,6 @@ NET START WazuhSvc`;
     setTimeout(() => setCopiedKey(null), 1800);
   };
 
-  const handleEnroll = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setEnrolling(true);
-    setEnrollError(null);
-    try {
-      const info = await onEnrollComputer(sensorHostname.trim() || 'my-computer');
-      setEnrolledInfo(info);
-    } catch (err) {
-      setEnrollError(err instanceof Error ? err.message : 'Failed to generate sensor key.');
-    } finally {
-      setEnrolling(false);
-    }
-  };
-
   const handleHostScan = async () => {
     setScanningHost(true);
     try {
@@ -289,34 +250,13 @@ NET START WazuhSvc`;
     }
   };
 
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!hostname.trim() || !ipAddress.trim()) return;
-    const ipList = ipAddress
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    await onRegisterEndpoint({
-      hostname: hostname.trim(),
-      ipAddress: ipList[0] || ipAddress.trim(),
-      ipAddresses: ipList,
-      os,
-      osVersion: osVersion.trim(),
-      wazuhAgentId: wazuhAgentId.trim(),
-    });
-    setHostname('');
-    setIpAddress('');
-    setShowAdd(false);
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-[#FFFFFF]">Endpoint Management, Real OS Sensors &amp; Wazuh</h1>
+          <h1 className="text-xl font-bold text-[#FFFFFF]">Endpoints, Secure Pairing &amp; Authorized Security</h1>
           <p className="text-xs text-[#8EB89C] mt-1">
-            Monitor any user computer (Windows, Linux, macOS) in real time via our lightweight Python sensor or forward
-            Wazuh Manager alerts directly into the Python AI detection engine.
+            Pair any Windows or Linux device via short-lived one-time pairing code, owner consent, and Admin approval — then inspect live device info and run authorized security scans.
           </p>
         </div>
 
@@ -334,30 +274,12 @@ NET START WazuhSvc`;
           )}
           <button
             type="button"
-            onClick={() => setShowConnectComputer((v) => !v)}
-            className="cyber-btn-tactile inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#0D2215] hover:bg-[#04A84B] text-[#FFFFFF] border border-[#04BF55]/35 hover:border-[#12DB69] whitespace-nowrap transition-colors"
-          >
-            <Laptop className="w-3.5 h-3.5" />
-            Connect Any Computer
-          </button>
-          <button
-            type="button"
             onClick={() => setShowSetup((v) => !v)}
             className="cyber-btn-tactile inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md bg-[#09180F] hover:bg-[#04A84B] text-[#FFFFFF] border border-[#04BF55]/30 hover:border-[#12DB69] whitespace-nowrap transition-colors"
           >
             <Terminal className="w-3.5 h-3.5" />
             Wazuh Setup &amp; Sync
           </button>
-          {canCreate && (
-            <button
-              type="button"
-              onClick={() => setShowAdd((v) => !v)}
-              className="cyber-btn-tactile inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md bg-[#09180F] hover:bg-[#04A84B] text-[#FFFFFF] border border-[#04BF55]/30 hover:border-[#12DB69] whitespace-nowrap transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Manual Entry
-            </button>
-          )}
         </div>
       </div>
 
@@ -383,101 +305,6 @@ NET START WazuhSvc`;
         userRole={userRole}
         onSelectEndpoint={(epId) => setSelectedId(epId)}
       />
-
-      {showConnectComputer && (
-        <div className="cyber-tab-enter p-5 rounded-md bg-[#09180F] border border-[#04BF55]/25 cyber-card-hover space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-bold text-[#FFFFFF]">
-                Connect Any Computer — Zero-Dependency Real OS Telemetry Sensor
-              </h2>
-              <p className="text-xs text-[#8EB89C] mt-0.5">
-                Monitors running processes &amp; command lines, outbound/listening network ports, OS authentication logs
-                (failed logins / sudo / Windows Security 4625 &amp; 4672), SHA-256 file integrity changes, and CPU/RAM
-                health — streaming live to the Python AI engine.
-              </p>
-            </div>
-          </div>
-
-          <form onSubmit={handleEnroll} className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              type="text"
-              value={sensorHostname}
-              onChange={(e) => setSensorHostname(e.target.value)}
-              placeholder="Computer name (e.g. rahul-laptop, office-win11, prod-ubuntu)"
-              className="flex-1 px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] font-mono placeholder:text-[#8EB89C]/60 focus:outline-none focus:border-[#04BF55]"
-            />
-            <button
-              type="submit"
-              disabled={enrolling}
-              className="px-4 py-2 text-xs font-semibold rounded-md bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] whitespace-nowrap transition-colors"
-            >
-              {enrolling ? 'Generating Token...' : 'Generate Sensor & Enrollment Key'}
-            </button>
-          </form>
-
-          {enrollError && <div className="text-xs text-[#FF8A8A] font-semibold">{enrollError}</div>}
-
-          {enrolledInfo && (
-            <div className="p-4 rounded-md bg-[#0D2215] border border-[#04BF55]/30 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#04BF55]/20 pb-3">
-                <div className="text-xs space-y-1">
-                  <div className="text-[#12DB69] font-bold">
-                    Sensor Enrollment Ready for {enrolledInfo.hostname} ({enrolledInfo.endpointId})
-                  </div>
-                  <div className="text-[#8EB89C] font-mono">
-                    Token issued once (hashed with scrypt on server) · Keep this terminal command private
-                  </div>
-                </div>
-                <a
-                  href={enrolledInfo.downloadUrl}
-                  download="sentinel_agent.py"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF] whitespace-nowrap transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Download sentinel_agent.py
-                </a>
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#FFFFFF]">Linux / macOS Terminal (One-Line Run)</span>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy('sensor-unix', enrolledInfo.linuxMacCommand)}
-                      className="inline-flex items-center gap-1 text-[#12DB69] hover:text-[#FFFFFF] font-semibold"
-                    >
-                      {copiedKey === 'sensor-unix' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedKey === 'sensor-unix' ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
-                  <pre className="p-3 rounded bg-[#040B06] border border-[#04BF55]/25 text-[11px] font-mono text-[#EBF5EE] overflow-x-auto">
-                    {enrolledInfo.linuxMacCommand}
-                  </pre>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#FFFFFF]">Windows PowerShell (Run on Any PC)</span>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy('sensor-win', enrolledInfo.windowsCommand)}
-                      className="inline-flex items-center gap-1 text-[#12DB69] hover:text-[#FFFFFF] font-semibold"
-                    >
-                      {copiedKey === 'sensor-win' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedKey === 'sensor-win' ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
-                  <pre className="p-3 rounded bg-[#040B06] border border-[#04BF55]/25 text-[11px] font-mono text-[#EBF5EE] overflow-x-auto">
-                    {enrolledInfo.windowsCommand}
-                  </pre>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
 
       {showSetup && (
         <div className="cyber-tab-enter p-5 rounded-md bg-[#09180F] border border-[#04BF55]/25 space-y-5">
@@ -583,65 +410,6 @@ NET START WazuhSvc`;
             </div>
           </div>
         </div>
-      )}
-
-      {showAdd && canCreate && (
-        <form onSubmit={handleRegister} className="cyber-tab-enter p-5 rounded-md bg-[#09180F] border border-[#04BF55]/25 space-y-4">
-          <h3 className="text-sm font-semibold text-[#FFFFFF]">Register New Monitored Endpoint</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <input
-              type="text"
-              value={hostname}
-              onChange={(e) => setHostname(e.target.value)}
-              placeholder="Hostname (e.g. web-prod-03)"
-              className="px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] placeholder:text-[#8EB89C]/60 focus:outline-none focus:border-[#04BF55]"
-              required
-            />
-            <input
-              type="text"
-              value={ipAddress}
-              onChange={(e) => setIpAddress(e.target.value)}
-              placeholder="IPv4 / IPv6 Address(es), comma-separated"
-              className="px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] font-mono placeholder:text-[#8EB89C]/60 focus:outline-none focus:border-[#04BF55]"
-              required
-            />
-            <select
-              value={os}
-              onChange={(e) => setOs(e.target.value as 'Linux' | 'Windows' | 'macOS')}
-              className="px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] focus:outline-none focus:border-[#04BF55]"
-            >
-              <option value="Linux">Linux</option>
-              <option value="Windows">Windows</option>
-              <option value="macOS">macOS</option>
-            </select>
-            <input
-              type="text"
-              value={osVersion}
-              onChange={(e) => setOsVersion(e.target.value)}
-              placeholder="OS Version"
-              className="px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] placeholder:text-[#8EB89C]/60 focus:outline-none focus:border-[#04BF55]"
-            />
-            <input
-              type="text"
-              value={wazuhAgentId}
-              onChange={(e) => setWazuhAgentId(e.target.value)}
-              placeholder="Wazuh Agent ID"
-              className="px-3 py-2 text-xs bg-[#0D2215] border border-[#04BF55]/30 rounded-md text-[#FFFFFF] font-mono placeholder:text-[#8EB89C]/60 focus:outline-none focus:border-[#04BF55]"
-            />
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowAdd(false)}
-              className="px-3.5 py-2 text-xs rounded-md bg-[#0D2215] text-[#EBF5EE] border border-[#04BF55]/30 hover:border-[#04BF55]"
-            >
-              Cancel
-            </button>
-            <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-md bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF] transition-colors">
-              Save Endpoint
-            </button>
-          </div>
-        </form>
       )}
 
       {/* Registered Endpoint vs External/Unmanaged IP Check */}
