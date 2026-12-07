@@ -57,6 +57,10 @@ foreach ($d in @("src", "public")) {
     $src = Join-Path $Root $d
     if (Test-Path $src) { Copy-Item -Recurse -Force $src (Join-Path $VercelDir $d) }
 }
+if (Test-Path (Join-Path $Root "server\mitreCatalog.ts")) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $VercelDir "server") | Out-Null
+    Copy-Item -Force (Join-Path $Root "server\mitreCatalog.ts") (Join-Path $VercelDir "server\mitreCatalog.ts")
+}
 
 # 3. render-backend: pure Python FastAPI backend + ML + YARA + DB schemas (secrets/DB excluded)
 $RenderFiles = @("render.yaml", "docker-compose.yml")
