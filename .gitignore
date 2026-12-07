@@ -38,8 +38,9 @@ data/
 ml/saved_model.json
 backend/quarantine/
 
-# Local IDE / Archives
+# Local IDE / Archives / Export Bundles
 .aistudio/
 .aistudio.zip
 .vscode/
 .idea/
+export-bundles/
