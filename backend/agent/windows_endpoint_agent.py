@@ -24,12 +24,14 @@ import platform
 import re
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -41,12 +43,125 @@ AGENT_DIR = Path(__file__).resolve().parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
-from endpoint_collectors import (  # noqa: E402
-    DEFAULT_QUEUE_DB,
-    OfflineEventQueue,
-    collect_permitted_events,
-    detect_os_display_version,
-)
+try:
+    from endpoint_collectors import (  # noqa: E402
+        DEFAULT_QUEUE_DB,
+        OfflineEventQueue,
+        collect_permitted_events,
+        detect_os_display_version,
+    )
+except ImportError:
+    DEFAULT_QUEUE_DB = Path.home() / ".apt_sentinel_queue.db"
+
+    def detect_os_display_version() -> str:
+        rel = platform.release()
+        ver = platform.version()
+        if os.name == "nt":
+            return f"Windows {rel} ({ver})"
+        return f"{platform.system()} {rel} ({ver})"
+
+    class OfflineEventQueue:  # type: ignore[no-redef]
+        def __init__(self, db_path: Path = DEFAULT_QUEUE_DB) -> None:
+            self.db_path = Path(db_path)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS queued_events (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)"
+                )
+
+        def enqueue(self, events: List[Dict[str, Any]]) -> None:
+            if not events:
+                return
+            with sqlite3.connect(self.db_path) as conn:
+                conn.executemany(
+                    "INSERT INTO queued_events (payload) VALUES (?)",
+                    [(json.dumps(ev),) for ev in events],
+                )
+                conn.execute(
+                    "DELETE FROM queued_events WHERE id NOT IN (SELECT id FROM queued_events ORDER BY id DESC LIMIT 1000)"
+                )
+
+        def peek_batch(self, limit: int = 40) -> List[Tuple[int, Dict[str, Any]]]:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute("SELECT id, payload FROM queued_events ORDER BY id ASC LIMIT ?", (limit,)).fetchall()
+            out: List[Tuple[int, Dict[str, Any]]] = []
+            for row_id, raw in rows:
+                try:
+                    out.append((int(row_id), json.loads(raw)))
+                except Exception:
+                    continue
+            return out
+
+        def delete_ids(self, row_ids: List[int]) -> None:
+            if not row_ids:
+                return
+            placeholders = ",".join("?" for _ in row_ids)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(f"DELETE FROM queued_events WHERE id IN ({placeholders})", tuple(row_ids))
+
+        def count(self) -> int:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM queued_events").fetchone()
+            return int(row[0] if row else 0)
+
+    def collect_permitted_events(  # type: ignore[misc]
+        permissions: Dict[str, bool],
+        *,
+        seen_keys: set[str],
+        seen_usb_ids: set[str],
+        fim_paths: List[str],
+        fim_baselines: Dict[str, str],
+        fim_initialized: List[bool],
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        events: List[Dict[str, Any]] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if os.name == "nt" and permissions.get("process_metadata", True):
+            try:
+                proc = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=5, check=False)
+                for line in (proc.stdout or "").splitlines()[:25]:
+                    parts = [p.strip().strip('"') for p in line.split('","')]
+                    if len(parts) >= 2 and parts[0]:
+                        key = f"proc:{parts[0]}:{parts[1]}"
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            events.append({
+                                "event_type": "process_start",
+                                "severity": "info",
+                                "process_name": parts[0],
+                                "pid": int(parts[1]) if parts[1].isdigit() else None,
+                                "summary": f"Active process observed: {parts[0]} (PID {parts[1]})",
+                                "observed_at": now_iso,
+                            })
+            except Exception:
+                pass
+        if os.name == "nt" and permissions.get("network_metadata", True):
+            try:
+                proc = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=5, check=False)
+                for line in (proc.stdout or "").splitlines():
+                    cols = line.split()
+                    if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() in ("ESTABLISHED", "SYN_SENT"):
+                        local_addr, remote_addr = cols[1], cols[2]
+                        r_ip = remote_addr.rsplit(":", 1)[0]
+                        if r_ip.startswith(("127.", "0.0.0.0", "[::")):
+                            continue
+                        key = f"net:{local_addr}->{remote_addr}"
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            r_port = remote_addr.rsplit(":", 1)[-1]
+                            events.append({
+                                "event_type": "network_connection",
+                                "severity": "info",
+                                "dest_ip": r_ip,
+                                "dest_port": int(r_port) if r_port.isdigit() else None,
+                                "protocol": "TCP",
+                                "summary": f"TCP {cols[3]} connection to {remote_addr} (PID {cols[4]})",
+                                "observed_at": now_iso,
+                            })
+                            if len(events) >= 20:
+                                break
+            except Exception:
+                pass
+        return events, "NOT_AVAILABLE_STANDALONE"
 
 AGENT_VERSION = "APT-Sentinel-Endpoint-Agent-2.2"
 DEFAULT_STATE_PATH = Path.home() / ".apt_sentinel_endpoint_agent.json"
@@ -97,16 +212,64 @@ def _http_json(
         return exc.code, err_body
 
 
-def _detect_network_addresses() -> Dict[str, Any]:
-    """Detect non-loopback LAN IPv4 and WireGuard VPN IPv4 addresses cleanly."""
+def _detect_windows_cmd_ipconfig() -> Tuple[List[str], List[str], Optional[str]]:
+    """Use Windows built-in CMD commands (`ipconfig`, `getmac`) so IP/MAC discovery never fails."""
     lan_ips: List[str] = []
     vpn_ips: List[str] = []
+    mac_addr: Optional[str] = None
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=5, check=False)
+            in_vpn_adapter = False
+            for line in (proc.stdout or "").splitlines():
+                low = line.lower()
+                if "adapter " in low and line.strip().endswith(":"):
+                    in_vpn_adapter = any(tok in low for tok in ("wireguard", "wg", "tun", "tap", "vpn", "wintun"))
+                elif "ipv4 address" in low or "ip address" in low:
+                    m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+                    if m:
+                        ip = m.group(1)
+                        if not ip.startswith(("127.", "169.254.")):
+                            if in_vpn_adapter or ip.startswith(("10.8.", "10.100.", "100.64.")):
+                                if ip not in vpn_ips:
+                                    vpn_ips.append(ip)
+                            elif ip not in lan_ips:
+                                lan_ips.append(ip)
+        except Exception:
+            pass
+        try:
+            gm = subprocess.run(["getmac", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4, check=False)
+            for line in (gm.stdout or "").splitlines():
+                m = re.search(r"([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})", line)
+                if m:
+                    cand = m.group(1).replace("-", ":").lower()
+                    if cand != "00:00:00:00:00:00":
+                        mac_addr = cand
+                        break
+        except Exception:
+            pass
+    if not mac_addr:
+        node = uuid.getnode()
+        if (node >> 40) % 2 == 0:
+            mac_addr = ":".join(f"{(node >> (8 * i)) & 0xFF:02x}" for i in reversed(range(6)))
+    return lan_ips, vpn_ips, mac_addr
+
+
+def _detect_network_addresses() -> Dict[str, Any]:
+    """Detect non-loopback LAN IPv4, WireGuard VPN IPv4, and MAC address cleanly (psutil + Windows CMD ipconfig)."""
+    lan_ips: List[str] = []
+    vpn_ips: List[str] = []
+    mac_addr: Optional[str] = None
 
     if psutil is not None:
         for iface_name, addrs in psutil.net_if_addrs().items():
             lower_iface = iface_name.lower()
             is_wg_iface = any(tok in lower_iface for tok in ("wireguard", "wg", "tun", "utun", "wintun"))
             for addr in addrs:
+                if addr.family == getattr(psutil, "AF_LINK", -1) and not mac_addr:
+                    cand = (addr.address or "").strip().replace("-", ":").lower()
+                    if cand and cand != "00:00:00:00:00:00" and ":" in cand:
+                        mac_addr = cand
                 if addr.family != socket.AF_INET:
                     continue
                 ip = addr.address
@@ -118,11 +281,23 @@ def _detect_network_addresses() -> Dict[str, Any]:
                 else:
                     if ip not in lan_ips:
                         lan_ips.append(ip)
-    else:
+
+    if not lan_ips or not mac_addr:
+        cmd_lan, cmd_vpn, cmd_mac = _detect_windows_cmd_ipconfig()
+        for ip in cmd_lan:
+            if ip not in lan_ips:
+                lan_ips.append(ip)
+        for ip in cmd_vpn:
+            if ip not in vpn_ips:
+                vpn_ips.append(ip)
+        if not mac_addr:
+            mac_addr = cmd_mac
+
+    if not lan_ips:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(0.3)
-                s.connect(("10.255.255.255", 1))
+                s.connect(("8.8.8.8", 80))
                 ip = s.getsockname()[0]
                 if ip and not ip.startswith("127."):
                     lan_ips.append(ip)
@@ -134,6 +309,7 @@ def _detect_network_addresses() -> Dict[str, Any]:
         "lan_ip": lan_ips[0] if lan_ips else None,
         "vpn_ip": vpn_ips[0] if vpn_ips else None,
         "ip_addresses": all_ips or ["127.0.0.1"],
+        "mac_address": mac_addr,
     }
 
 
@@ -152,6 +328,36 @@ def _detect_connection_mode(server_url: str, net_info: Dict[str, Any], forced_mo
 
 def _collect_system_metrics() -> Dict[str, Any]:
     if psutil is None:
+        if os.name == "nt":
+            try:
+                ps_cmd = (
+                    "$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average;"
+                    "$os=Get-CimInstance Win32_OperatingSystem;"
+                    "$mem=[math]::Round((($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/$os.TotalVisibleMemorySize)*100,1);"
+                    "$d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\";"
+                    "$disk=if($d -and $d.Size -gt 0){[math]::Round((($d.Size-$d.FreeSpace)/$d.Size)*100,1)}else{0};"
+                    "\"$cpu|$mem|$disk\""
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                vals = (proc.stdout or "").strip().split("|")
+                ns = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=4, check=False)
+                conn_cnt = sum(1 for ln in (ns.stdout or "").splitlines() if "ESTABLISHED" in ln or "LISTENING" in ln)
+                if len(vals) == 3:
+                    return {
+                        "cpu_usage": float(vals[0] or 0.0),
+                        "memory_usage": float(vals[1] or 0.0),
+                        "disk_usage": float(vals[2] or 0.0),
+                        "uptime_seconds": 0.0,
+                        "connection_count": int(conn_cnt),
+                    }
+            except Exception:
+                pass
         return {"cpu_usage": 0.0, "memory_usage": 0.0, "disk_usage": 0.0, "uptime_seconds": 0.0, "connection_count": 0}
     try:
         disk_root = "C:\\" if os.name == "nt" else "/"
@@ -188,7 +394,7 @@ def _ask_user_permission(title: str, message: str, fallback_prompt: str) -> bool
         print(message)
         try:
             ans = input(fallback_prompt).strip().upper()
-            return ans == "ALLOW"
+            return ans in ("ALLOW", "YES", "Y")
         except EOFError:
             return False
 
@@ -504,6 +710,7 @@ def main() -> int:
     parser.add_argument("--queue-db", default=str(DEFAULT_QUEUE_DB), help="Path to local SQLite offline event queue")
     parser.add_argument("--status", action="store_true", help="Display enrollment status, permissions, and offline queue count")
     parser.add_argument("--once", action="store_true", help="Send a single heartbeat after enrollment and exit cleanly")
+    parser.add_argument("--consent", action="store_true", help="Explicitly confirm device owner enrollment consent via CLI")
     parser.add_argument("--uninstall", action="store_true", help="Remove stored agent credentials, offline queue, and startup task")
     args = parser.parse_args()
 
@@ -591,7 +798,7 @@ def main() -> int:
             )
             return 1
 
-        if not prompt_device_join_permission(base, conn_mode, code_clean, invite_info=invite_info):
+        if not args.consent and not prompt_device_join_permission(base, conn_mode, code_clean, invite_info=invite_info):
             print("Device join cancelled: device owner did not grant consent.", file=sys.stderr)
             return 1
 
@@ -606,6 +813,7 @@ def main() -> int:
             "vpn_ip": vpn_ip,
             "connection_mode": conn_mode,
             "ip_addresses": net_info["ip_addresses"],
+            "mac_address": net_info.get("mac_address"),
             "username": getpass.getuser(),
             "department": invite_info.get("department") or args.department,
             "agent_version": AGENT_VERSION,

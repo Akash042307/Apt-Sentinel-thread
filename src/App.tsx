@@ -1105,7 +1105,7 @@ function SocWorkspace() {
     const endpointId = data.device?.id || targetHostname;
     const token = data.agentToken || '';
     const origin = getBackendOrigin();
-    const downloadUrl = `${origin}/api/agent/download?device_uid=${encodeURIComponent(endpointId)}&token=${encodeURIComponent(token)}`;
+    const downloadUrl = `${origin}/api/agent/download?device_uid=${encodeURIComponent(endpointId)}&agent=monitor&token=${encodeURIComponent(token)}`;
     if (currentUser.role !== 'Read-Only Viewer') {
       await recordAuditLog({
         actorUid: currentUser.uid,

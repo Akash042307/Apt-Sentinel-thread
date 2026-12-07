@@ -275,14 +275,23 @@ def _create_invite_code_row(
     db.refresh(row)
     lan_ip = _detect_server_lan_ip()
     company = _resolve_company_identity(db, row.tenant_id)
+    server_url = str(request.base_url).rstrip("/") if request and request.base_url else f"http://{lan_ip}:8000"
+    win_cmd = (
+        f'curl -sSL "{server_url}/api/agent/download?agent=endpoint" -o "%TEMP%\\apt_agent.py" '
+        f'&& python "%TEMP%\\apt_agent.py" --server "{server_url}" --enroll-code "{invite_code}" --department "{row.department}"'
+    )
+    linux_cmd = (
+        f'curl -sSL "{server_url}/api/agent/download?agent=endpoint" -o /tmp/apt_agent.py '
+        f'&& python3 /tmp/apt_agent.py --server "{server_url}" --enroll-code "{invite_code}" --department "{row.department}"'
+    )
     return {
         "success": True,
         "invite": _serialize_enrollment(row),
         "company": company,
-        "serverLanUrl": f"http://{lan_ip}:8000",
-        "agentCommand": f"python backend/agent/windows_endpoint_agent.py --server http://{lan_ip}:8000 --enroll-code {invite_code}",
-        "linuxAgentCommand": f"python3 backend/agent/linux_endpoint_agent.py --server http://{lan_ip}:8000 --enroll-code {invite_code}",
-        "vpnAgentCommand": f"python backend/agent/windows_endpoint_agent.py --server https://<SOC-WG-VPN-IP> --enroll-code {invite_code} --mode VPN",
+        "serverLanUrl": server_url,
+        "agentCommand": win_cmd,
+        "linuxAgentCommand": linux_cmd,
+        "vpnAgentCommand": f'python "%TEMP%\\apt_agent.py" --server "{server_url}" --enroll-code "{invite_code}" --mode VPN',
     }
 
 

@@ -87,8 +87,8 @@ export function OrganizationEnrollmentPanel({
   onSelectEndpoint: (endpointId: string) => void;
   onRefreshFleet?: () => void;
 }) {
-  const isAdmin = userRole === 'Super Administrator' || userRole === 'Security Administrator';
-  const canOperate = userRole !== 'Read-Only Viewer';
+  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'CEO', 'IT Manager'].includes(userRole);
+  const canOperate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
 
   const [summary, setSummary] = useState<OrgFleetSummary | null>(null);
   const [devices, setDevices] = useState<OrgDeviceRow[]>([]);
@@ -135,6 +135,10 @@ export function OrganizationEnrollmentPanel({
 
   useEffect(() => {
     void loadOrgData();
+    const timer = window.setInterval(() => {
+      void loadOrgData();
+    }, 6000);
+    return () => window.clearInterval(timer);
   }, [loadOrgData]);
 
   const handleIssueInvite = async (e: React.FormEvent) => {
@@ -161,8 +165,8 @@ export function OrganizationEnrollmentPanel({
         }),
       });
       const originHost = getBackendOrigin();
-      const cmd = `python backend/agent/windows_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
-      const linuxCmd = `python3 backend/agent/linux_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
+      const cmd = `curl -sSL "${originHost}/api/agent/download?agent=endpoint" -o "%TEMP%\\apt_agent.py" && python "%TEMP%\\apt_agent.py" --server "${originHost}" --enroll-code "${res.invite.inviteCode}" --department "${res.invite.department}"`;
+      const linuxCmd = `curl -sSL "${originHost}/api/agent/download?agent=endpoint" -o /tmp/apt_agent.py && python3 /tmp/apt_agent.py --server "${originHost}" --enroll-code "${res.invite.inviteCode}" --department "${res.invite.department}"`;
       setIssuedCode(res.invite.inviteCode || null);
       setIssuedCmd(cmd);
       setIssuedLinuxCmd(linuxCmd);
