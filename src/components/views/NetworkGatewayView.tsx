@@ -237,6 +237,7 @@ export function NetworkGatewayView({ userRole }: { userRole: UserRole }) {
     try {
       const res = await safeFetchJson<{ gateway: GatewayNodeItem; gatewayToken: string }>('/api/gateway/register', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           gateway_name: gwName.trim(),
           gateway_mode: gwMode,
@@ -275,6 +276,7 @@ export function NetworkGatewayView({ userRole }: { userRole: UserRole }) {
     try {
       await safeFetchJson(`/api/gateway/devices/${encodeURIComponent(deviceUid)}/approve`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision }),
       });
       setNotice(`Device ${deviceUid} monitoring set to ${decision}.`);

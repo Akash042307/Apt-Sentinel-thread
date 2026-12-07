@@ -228,6 +228,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
     try {
       const res = await safeFetchJson<{ device: MonitoredDevice; agentToken: string }>('/api/devices/register', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           hostname: hostname.trim(),
           ip_address: ipAddress.trim(),
@@ -279,6 +280,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
     try {
       await safeFetchJson(`/api/devices/${encodeURIComponent(device.id)}`, {
         method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ is_authorized: !device.isAuthorized }),
       });
       await loadAll();
@@ -293,7 +295,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
     try {
       const res = await safeFetchJson<{ connected: boolean; error?: string; agents?: WazuhAgentItem[] }>(
         '/api/wazuh/sync',
-        { method: 'POST', body: JSON.stringify({}) },
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
       );
       if (!res.connected) {
         setWazuhError(res.error || 'Wazuh Manager is not configured or unreachable.');
@@ -313,6 +315,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
     try {
       await safeFetchJson(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ note: 'Acknowledged from Authorized Device Monitor' }),
       });
       stopCriticalSiren();

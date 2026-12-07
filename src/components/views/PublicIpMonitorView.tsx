@@ -117,6 +117,7 @@ export function PublicIpMonitorView({ userRole }: { userRole: UserRole }) {
         alert?: { id: string; severity: string; title: string } | null;
       }>('/api/public-ip/consent', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           consent_granted: true,
           consent_version: 'v1.0',

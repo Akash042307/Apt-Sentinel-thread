@@ -126,6 +126,9 @@ export async function safeFetchJson<T = unknown>(
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   const headers = new Headers(fetchInit.headers);
+  if (typeof fetchInit.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   if (!headers.has('X-Requested-With')) {
     headers.set('X-Requested-With', 'XMLHttpRequest');
   }
