@@ -103,11 +103,15 @@ export async function exchangeFirebaseToken(
   idToken: string,
   options?: { display_name?: string; phone_number?: string },
 ): Promise<{ access_token: string; user: SocUser }> {
-  const { data } = await api.post('/api/auth/firebase', {
-    id_token: idToken,
-    display_name: options?.display_name,
-    phone_number: options?.phone_number,
-  });
+  const { data } = await api.post(
+    '/api/auth/firebase',
+    {
+      id_token: idToken,
+      display_name: options?.display_name,
+      phone_number: options?.phone_number,
+    },
+    { timeout: 4500 },
+  );
   setStoredToken(data.access_token);
   return data;
 }
