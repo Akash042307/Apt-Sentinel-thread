@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Download, Play, Plug, RefreshCw, Shield, ShieldCheck, Terminal, Users, AlertCircle } from 'lucide-react';
-import { safeFetchJson } from '../../lib/apiClient.ts';
-import { API_BASE_URL, getBackendOrigin, getJwtToken } from '../../lib/http.ts';
+import { apiFetch, safeFetchJson } from '../../lib/apiClient.ts';
+import { getBackendOrigin } from '../../lib/http.ts';
 import { EnterpriseGovernancePanel } from './EnterpriseGovernancePanel.tsx';
 import MagicBento, {
   BentoAutomationVisual,
@@ -103,10 +103,7 @@ export function SettingsView({
     const qs = new URLSearchParams({ limit: '500' });
     if (auditActionFilter !== 'ALL') qs.set('action', auditActionFilter);
     if (auditSearch.trim()) qs.set('search', auditSearch.trim());
-    const token = getJwtToken();
-    const resp = await fetch(`${API_BASE_URL}/api/audit-logs/export?${qs.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const resp = await apiFetch(`/api/audit-logs/export?${qs.toString()}`);
     if (!resp.ok) return;
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, FileText, ShieldCheck } from 'lucide-react';
-import { safeFetchJson } from '../../lib/apiClient.ts';
-import { API_BASE_URL, getJwtToken } from '../../lib/http.ts';
+import { apiFetch, safeFetchJson } from '../../lib/apiClient.ts';
 import { generateSecurityPdfReport } from '../../lib/reportGenerator.ts';
 import { fetchBackendReports, generateBackendReport } from '../../services/api.ts';
 import type {
@@ -70,10 +69,7 @@ export function ReportsView({
   }, [endpoints.length, incidents.length]);
 
   const handleExportSavedReport = async (reportId: string, fmt: 'json' | 'csv') => {
-    const token = getJwtToken();
-    const resp = await fetch(`${API_BASE_URL}/api/reports/${encodeURIComponent(reportId)}/export?fmt=${fmt}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const resp = await apiFetch(`/api/reports/${encodeURIComponent(reportId)}/export?fmt=${fmt}`);
     if (!resp.ok) return;
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);

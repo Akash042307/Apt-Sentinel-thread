@@ -17,8 +17,8 @@ import {
   Wifi,
   XCircle,
 } from 'lucide-react';
-import { safeFetchJson } from '../../lib/apiClient.ts';
-import { API_BASE_URL, getBackendOrigin, getJwtToken } from '../../lib/http.ts';
+import { apiFetch, safeFetchJson } from '../../lib/apiClient.ts';
+import { getBackendOrigin } from '../../lib/http.ts';
 import type { UserRole } from '../../types/soc.ts';
 
 interface GatewayNodeItem {
@@ -214,10 +214,7 @@ export function NetworkGatewayView({ userRole }: { userRole: UserRole }) {
     if (selectedDeviceUid !== 'all') qs.set('device_uid', selectedDeviceUid);
     if (protocolFilter !== 'all') qs.set('protocol', protocolFilter);
     if (severityFilter !== 'all') qs.set('severity', severityFilter);
-    const token = getJwtToken();
-    const resp = await fetch(`${API_BASE_URL}/api/gateway/traffic/export?${qs.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const resp = await apiFetch(`/api/gateway/traffic/export?${qs.toString()}`);
     if (!resp.ok) return;
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);

@@ -480,8 +480,27 @@ def test_analyst_cannot_accept_isolate_or_delete_and_admin_delete_cascades_clean
     assert rest.status_code == 200, rest.text
     assert rest.json()["device"]["status"] == "active"
 
-    # 6. Admin runs scan then removes device -> deletes cleanly with zero FK IntegrityError (200)
-    assert client.post(f"/api/endpoints/{ep_id}/universal-scan", headers=admin_hdrs, json={}).status_code == 200
+    # 6. Admin runs all 3 scan modes (quick default, full, custom) + invalid check, then removes device -> deletes cleanly with zero FK IntegrityError (200)
+    quick_res = client.post(f"/api/endpoints/{ep_id}/universal-scan", headers=admin_hdrs, json={})
+    assert quick_res.status_code == 200, quick_res.text
+    assert quick_res.json()["scan"]["avEngine"] == "universal-quick"
+
+    full_res = client.post(f"/api/endpoints/{ep_id}/universal-scan", headers=admin_hdrs, json={"scan_mode": "full"})
+    assert full_res.status_code == 200, full_res.text
+    assert full_res.json()["scan"]["avEngine"] == "universal-full"
+
+    custom_res = client.post(
+        f"/api/endpoints/{ep_id}/universal-scan",
+        headers=admin_hdrs,
+        json={"scan_mode": "custom", "custom_path": "8.8.8.8"},
+    )
+    assert custom_res.status_code == 200, custom_res.text
+    assert custom_res.json()["scan"]["avEngine"] == "universal-custom"
+    assert custom_res.json()["scan"]["targetPath"] == "8.8.8.8"
+
+    invalid_res = client.post(f"/api/endpoints/{ep_id}/universal-scan", headers=admin_hdrs, json={"scan_mode": "invalid"})
+    assert invalid_res.status_code == 422
+
     rem = client.delete(f"/api/devices/{ep_id}", headers=admin_hdrs)
     assert rem.status_code == 200, rem.text
     assert rem.json()["deletedId"] == ep_id

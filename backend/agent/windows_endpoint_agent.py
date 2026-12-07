@@ -519,11 +519,18 @@ def _execute_defender_scan_job(
         scanned = 0
         findings: List[Dict[str, Any]] = []
         suspicious_exts = {".ps1", ".vbs", ".bat", ".hta", ".scr", ".pif"}
-        scan_root = Path(target_path.split(";")[0].strip()) if target_path and target_path not in ("QUICK_SYSTEM_SCAN", "FULL_SYSTEM_SCAN") else Path.home()
+        is_full = "FULL_SYSTEM_SCAN" in target_path
+        is_quick = not target_path or "QUICK_SYSTEM_SCAN" in target_path
+        scan_root = Path.home() if (is_full or is_quick) else Path(target_path.split(";")[0].strip())
         if scan_root.is_file():
             targets = [scan_root]
         elif scan_root.is_dir():
-            targets = [p for p in scan_root.iterdir() if p.is_file()][:250]
+            if is_full:
+                targets = [p for p in scan_root.rglob("*") if p.is_file()][:600]
+            elif not is_quick:
+                targets = [p for p in scan_root.rglob("*") if p.is_file()][:400]
+            else:
+                targets = [p for p in scan_root.iterdir() if p.is_file()][:250]
         else:
             targets = []
         for fpath in targets:

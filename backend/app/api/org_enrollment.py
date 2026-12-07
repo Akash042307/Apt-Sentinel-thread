@@ -9,7 +9,7 @@ import secrets
 import socket
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -23,12 +23,14 @@ from ..models.entities import (
     Device,
     DeviceEnrollmentRequest,
     EndpointPermissionRequest,
+    NetworkEvent,
     SecurityAlert,
     SecurityScanJob,
     Tenant,
     User,
 )
 from ..services.audit_service import record_audit_log
+from ..services.detection_service import process_event_through_pipeline
 from ..services.endpoint_permission_service import create_permission_request
 from ..services.threat_intel_service import analyze_indicator
 from ..services.usb_security_service import security_events_ws
@@ -182,6 +184,11 @@ class QuickDeviceScanRequest(BaseModel):
     scan_mode: str = Field(default="quick", pattern="^(quick|full|custom)$")
     requested_scope: List[str] = Field(default_factory=lambda: ["QUICK_SYSTEM_SCAN"], min_length=1, max_length=10)
     ttl_seconds: int = Field(default=600, ge=30, le=900)
+
+
+class UniversalScanRequest(BaseModel):
+    scan_mode: str = Field(default="quick", pattern="^(quick|full|custom)$")
+    custom_path: Optional[str] = Field(default=None, max_length=300)
 
 
 def _xor_wrap_token(raw_token: str, claim_secret: str) -> str:
@@ -1308,19 +1315,29 @@ async def request_registered_device_scan_permission(
 async def run_universal_device_security_scan(
     endpoint_id: str,
     request: Request,
+    payload: Optional[UniversalScanRequest] = Body(default=None),
     current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Run an immediate universal security audit across ANY authorized connected device (Windows/Linux/WebPair/Mobile/Host)."""
+    """Run an immediate universal security scan (quick, full, or custom) across ANY authorized connected device."""
+    from pathlib import Path
+
     dev = db.query(Device).filter(Device.device_uid == endpoint_id).first()
     if not dev:
         raise HTTPException(status_code=404, detail=f"Endpoint '{endpoint_id}' not found.")
     if dev.status == "revoked" or dev.is_authorized is False:
         raise HTTPException(status_code=403, detail="Cannot scan a revoked or unauthorized device.")
 
+    scan_mode = (payload.scan_mode if payload else "quick").lower()
+    custom_target = (payload.custom_path or "").strip() if payload else ""
     now = datetime.now(timezone.utc)
     findings: List[Dict[str, Any]] = []
     checks_count = 0
+    created_detections: List[Dict[str, Any]] = []
+    correlated_apt: Optional[Dict[str, Any]] = None
+
+    alert_limit = 100 if scan_mode == "full" else 40
+    det_limit = 60 if scan_mode == "full" else 25
 
     # 1. Inspect open/high alerts and ML/Rule detections associated with this device
     open_alerts = (
@@ -1332,7 +1349,7 @@ async def run_universal_device_security_scan(
             SecurityAlert.status.in_(("open", "investigating")),
         )
         .order_by(SecurityAlert.detected_at.desc())
-        .limit(40)
+        .limit(alert_limit)
         .all()
     )
     checks_count += max(1, len(open_alerts))
@@ -1352,7 +1369,7 @@ async def run_universal_device_security_scan(
         db.query(Detection)
         .filter((Detection.device_id == dev.id) | (Detection.endpoint_uid == dev.device_uid) | (Detection.hostname == dev.hostname))
         .order_by(Detection.detected_at.desc())
-        .limit(25)
+        .limit(det_limit)
         .all()
     )
     checks_count += len(detections)
@@ -1368,12 +1385,37 @@ async def run_universal_device_security_scan(
                 }
             )
 
-    # 2. Check Threat Intelligence reputation for all recorded IPs of the device
-    candidate_ips = []
+    # 2. Check Threat Intelligence reputation for device IPs (and network peer IPs during full scan)
+    candidate_ips: List[str] = []
     for raw_ip in [dev.ip_address, dev.lan_ip, dev.vpn_ip, *(dev.ip_addresses or [])]:
         if raw_ip and raw_ip.strip() and raw_ip.strip() not in candidate_ips and not raw_ip.startswith(("127.", "0.0.0.0")):
             candidate_ips.append(raw_ip.strip())
-    for ip_val in candidate_ips[:5]:
+
+    if scan_mode == "full":
+        net_rows = (
+            db.query(NetworkEvent)
+            .filter(NetworkEvent.device_id == dev.id)
+            .order_by(NetworkEvent.observed_at.desc())
+            .limit(20)
+            .all()
+        )
+        checks_count += len(net_rows)
+        for nr in net_rows:
+            for cand in (nr.source_ip, nr.dest_ip):
+                if cand and cand not in candidate_ips and not cand.startswith(("127.", "0.0.0.0")):
+                    candidate_ips.append(cand)
+            if nr.dest_port in (4444, 1337, 31337, 5555, 6667):
+                findings.append(
+                    {
+                        "threatName": f"Suspicious Network Port ({nr.dest_port})",
+                        "filePath": f"{nr.dest_ip or dev.ip_address}:{nr.dest_port}",
+                        "severity": "HIGH",
+                        "engine": "Full-Network-Audit",
+                        "description": f"Observed connection to high-risk port {nr.dest_port} on {nr.dest_ip or dev.hostname}.",
+                    }
+                )
+
+    for ip_val in candidate_ips[: (10 if scan_mode == "full" else 5)]:
         checks_count += 1
         try:
             ti = analyze_indicator(db, "ip", ip_val, actor_uid=current_user.email)
@@ -1391,40 +1433,118 @@ async def run_universal_device_security_scan(
         except Exception:
             pass
 
-    # 3. If scanning the local SOC runtime host, inspect live OS processes & network sockets directly
+    # 3. Runtime Host inspection (quick or full) + Custom path/indicator inspection
     is_local_host = dev.device_uid.startswith("dev_host_") or dev.hostname.lower() == socket.gethostname().lower()
-    if is_local_host:
+    if is_local_host or scan_mode == "full":
         try:
             metrics = collect_system_metrics()
-            procs = collect_running_processes(limit=60)
-            conns = collect_network_connections(limit=60)
-            checks_count += len(procs) + len(conns)
-            dev.cpu_usage = float(metrics.get("cpuPercent", dev.cpu_usage))
-            dev.ram_usage = float(metrics.get("ramPercent", dev.ram_usage))
-            dev.disk_usage = float(metrics.get("diskPercent", dev.disk_usage))
-            dev.last_heartbeat = now
-            for item in inspect_suspicious_host_activity(procs, conns):
-                findings.append(
-                    {
-                        "threatName": item.get("action") or "HOST_SUSPICIOUS_ACTIVITY",
-                        "filePath": item.get("processName") or item.get("destIp") or dev.hostname,
-                        "severity": str(item.get("severity") or "MEDIUM").upper(),
-                        "engine": "Runtime-Host-Scanner",
-                        "description": str(item.get("summary") or "")[:220],
-                    }
-                )
+            proc_lim = 150 if scan_mode == "full" else 60
+            conn_lim = 150 if scan_mode == "full" else 60
+            procs = collect_running_processes(limit=proc_lim) if is_local_host else []
+            conns = collect_network_connections(limit=conn_lim) if is_local_host else []
+            checks_count += len(procs) + len(conns) + 1
+            if is_local_host:
+                dev.cpu_usage = float(metrics.get("cpuPercent", dev.cpu_usage))
+                dev.ram_usage = float(metrics.get("ramPercent", dev.ram_usage))
+                dev.disk_usage = float(metrics.get("diskPercent", dev.disk_usage))
+                dev.last_heartbeat = now
+                for item in inspect_suspicious_host_activity(procs, conns):
+                    findings.append(
+                        {
+                            "threatName": item.get("action") or "HOST_SUSPICIOUS_ACTIVITY",
+                            "filePath": item.get("processName") or item.get("destIp") or dev.hostname,
+                            "severity": str(item.get("severity") or "MEDIUM").upper(),
+                            "engine": "Runtime-Host-Scanner",
+                            "description": str(item.get("summary") or "")[:220],
+                        }
+                    )
         except Exception:
             pass
 
+    if scan_mode == "custom" and custom_target:
+        checks_count += 1
+        cpath = Path(custom_target)
+        if is_local_host and cpath.exists():
+            susp_exts = {".ps1", ".vbs", ".bat", ".hta", ".scr", ".pif"}
+            targets = [cpath] if cpath.is_file() else [p for p in cpath.rglob("*") if p.is_file()][:200]
+            for fp in targets:
+                checks_count += 1
+                if fp.suffix.lower() in susp_exts:
+                    findings.append(
+                        {
+                            "threatName": f"Custom Path Suspicious Script ({fp.name})",
+                            "filePath": str(fp),
+                            "severity": "MEDIUM",
+                            "engine": "Custom-Path-Scanner",
+                            "description": f"Flagged script artifact in custom scan target {custom_target}.",
+                        }
+                    )
+        else:
+            # Custom indicator/IP/URL/keyword targeted scan
+            ind_type = "ip"
+            try:
+                ipaddress.ip_address(custom_target)
+            except ValueError:
+                ind_type = "url" if "://" in custom_target else "domain"
+            if "." in custom_target:
+                try:
+                    ti_c = analyze_indicator(db, ind_type, custom_target, actor_uid=current_user.email)
+                    rep_c = str(ti_c.get("reputation") or "").lower()
+                    if rep_c in ("malicious", "suspicious"):
+                        findings.append(
+                            {
+                                "threatName": f"Custom Target Threat ({custom_target})",
+                                "filePath": custom_target,
+                                "severity": "HIGH" if rep_c == "malicious" else "MEDIUM",
+                                "engine": "Custom-TI-Scanner",
+                                "description": str(ti_c.get("threatContext") or f"Custom target reputation: {rep_c}"),
+                            }
+                        )
+                except Exception:
+                    pass
+
+    # Persist any newly found runtime/TI threats through the Detection & APT Correlation pipeline
+    for f in findings[:5]:
+        if f.get("engine") in ("Threat-Intelligence", "Runtime-Host-Scanner", "Custom-Path-Scanner", "Custom-TI-Scanner", "Full-Network-Audit"):
+            al_row = SecurityAlert(
+                alert_uid=f"scn_{int(now.timestamp())}_{secrets.token_hex(4)}",
+                device_id=dev.id,
+                endpoint_uid=dev.device_uid,
+                hostname=dev.hostname,
+                source="Python-Engine",
+                event_type="SCAN_THREAT_DETECTED",
+                category="process" if "Scanner" in str(f.get("engine")) else "network",
+                severity=str(f.get("severity") or "medium").lower(),
+                status="open",
+                title=str(f.get("threatName") or "SCAN_THREAT_DETECTED")[:200],
+                description=str(f.get("description") or f"Detected during {scan_mode} scan on {dev.hostname}")[:1500],
+                file_path=str(f.get("filePath") or "")[:500] or None,
+                is_demo=False,
+                is_test=False,
+                tenant_id=dev.tenant_id,
+                detected_at=now,
+            )
+            db.add(al_row)
+            db.commit()
+            db.refresh(al_row)
+            try:
+                pipe = process_event_through_pipeline(db, al_row)
+                created_detections.extend(pipe.get("detections") or [])
+                if pipe.get("correlatedApt"):
+                    correlated_apt = pipe["correlatedApt"]
+            except Exception:
+                pass
+
     final_status = "threat_detected" if findings else "completed_clean"
     scan_uid = f"uscan_{secrets.token_hex(6)}"
+    engine_label = f"universal-{scan_mode}"
     job = SecurityScanJob(
         scan_uid=scan_uid,
         scan_type="endpoint",
         target_identifier=dev.ip_address,
-        target_path=f"UNIVERSAL_AUDIT:{dev.hostname}",
+        target_path=custom_target or f"{scan_mode.upper()}_SCAN:{dev.hostname}",
         endpoint_uid=dev.device_uid,
-        av_engine="universal-audit",
+        av_engine=engine_label,
         status=final_status,
         progress_pct=100,
         files_scanned=checks_count,
@@ -1444,7 +1564,7 @@ async def run_universal_device_security_scan(
         action="UNIVERSAL_DEVICE_SCAN_COMPLETED",
         target_type="endpoint",
         target_id=dev.device_uid,
-        details=f"Universal security scan on {dev.hostname} ({dev.ip_address}): checked={checks_count}, threats={len(findings)}, status={final_status}.",
+        details=f"{scan_mode.upper()} device scan on {dev.hostname} ({dev.ip_address}): checked={checks_count}, threats={len(findings)}, status={final_status}.",
         ip_address=request.client.host if request.client else None,
     )
     db.commit()
@@ -1453,8 +1573,10 @@ async def run_universal_device_security_scan(
     scan_payload = {
         "scanUid": job.scan_uid,
         "scanType": job.scan_type,
+        "scanMode": scan_mode,
         "endpointId": job.endpoint_uid,
         "targetIdentifier": job.target_identifier,
+        "targetPath": job.target_path,
         "avEngine": job.av_engine,
         "status": job.status,
         "progressPct": job.progress_pct,
@@ -1465,7 +1587,16 @@ async def run_universal_device_security_scan(
         "completedAt": job.completed_at.isoformat() if job.completed_at else None,
     }
     await broadcast_security_event_both("SCAN_PROGRESS", scan_payload, security_events_ws)
-    return {"success": True, "scan": scan_payload}
+    for det in created_detections:
+        await broadcast_security_event_both("telemetry:detection", det, security_events_ws)
+    if correlated_apt:
+        await broadcast_security_event_both("telemetry:apt", correlated_apt, security_events_ws)
+    return {
+        "success": True,
+        "scan": scan_payload,
+        "detections": created_detections,
+        "correlatedApt": correlated_apt,
+    }
 
 
 @router.patch("/api/endpoints/{endpoint_id}/permissions")

@@ -97,12 +97,13 @@ interface EndpointScanJobItem {
   scanUid: string;
   endpointId?: string | null;
   targetIdentifier: string;
+  targetPath?: string | null;
   avEngine: string;
   status: string;
   progressPct: number;
   filesScanned: number;
   threatsFound: number;
-  findings: Array<{ threatName?: string; filePath?: string; severity?: string }>;
+  findings: Array<{ threatName?: string; filePath?: string; severity?: string; engine?: string; description?: string }>;
   startedAt?: string | null;
   completedAt?: string | null;
 }
@@ -160,6 +161,8 @@ export function OrganizationEnrollmentPanel({
   const [autoConnectOnAccept, setAutoConnectOnAccept] = useState(true);
   const [editingPermsDevice, setEditingPermsDevice] = useState<OrgDeviceRow | null>(null);
   const [draftPerms, setDraftPerms] = useState<Record<string, boolean>>({});
+  const [scanMode, setScanMode] = useState<'quick' | 'full' | 'custom'>('quick');
+  const [customScanPath, setCustomScanPath] = useState('');
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -297,12 +300,16 @@ export function OrganizationEnrollmentPanel({
       }>(`/api/endpoints/${encodeURIComponent(dev.endpointId)}/universal-scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          scan_mode: scanMode,
+          custom_path: scanMode === 'custom' && customScanPath.trim() ? customScanPath.trim() : undefined,
+        }),
       });
       setNotice(
-        `Scan completed for ${dev.hostname} (${res.scan.scanUid}): status=${res.scan.status}, checks=${res.scan.filesScanned}, threats=${res.scan.threatsFound}.`,
+        `${scanMode.toUpperCase()} Scan completed for ${dev.hostname} (${res.scan.scanUid}): status=${res.scan.status}, checks=${res.scan.filesScanned}, threats=${res.scan.threatsFound}.`,
       );
       await loadOrgData();
+      await onRefreshFleet?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to scan device.');
     } finally {
@@ -314,16 +321,22 @@ export function OrganizationEnrollmentPanel({
     setError(null);
     setNotice(null);
     try {
+      const scope =
+        scanMode === 'custom' && customScanPath.trim()
+          ? [customScanPath.trim()]
+          : scanMode === 'full'
+            ? ['FULL_SYSTEM_SCAN']
+            : ['QUICK_SYSTEM_SCAN'];
       const res = await safeFetchJson<{ permissionRequest: { requestUid: string; targetHostname: string; targetIp: string } }>(
         `/api/endpoints/${encodeURIComponent(dev.endpointId)}/request-scan-permission`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requested_scope: ['C:\\Users\\Public'], ttl_seconds: 300 }),
+          body: JSON.stringify({ scan_mode: scanMode, requested_scope: scope, ttl_seconds: 300 }),
         },
       );
       setNotice(
-        `Scan permission request (${res.permissionRequest.requestUid}) sent to ${dev.hostname} (${dev.ipAddress}). Once device owner clicks Allow, click "Run Authorized Scan" below.`,
+        `${scanMode.toUpperCase()} scan permission request (${res.permissionRequest.requestUid}) sent to ${dev.hostname} (${dev.ipAddress}). Once device owner clicks Allow, click "Run Authorized Scan" below.`,
       );
       await loadOrgData();
     } catch (err) {
@@ -746,7 +759,43 @@ export function OrganizationEnrollmentPanel({
         </div>
       </div>
 
-      {/* Step 3 & 4: Device-Wise Suspicious Activity & Scan Matrix */}
+      {/* Step 3 & 4: 3-Way Device Security Scan Controls + Fleet Matrix */}
+      <div className="p-3.5 rounded bg-[#0D2215]/70 border border-[#04BF55]/25 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-[#FFFFFF]">Device Scan Mode (3 Ways):</span>
+          {(
+            [
+              ['quick', '1. Quick Scan'],
+              ['full', '2. Full Deep Scan'],
+              ['custom', '3. Custom Path / IP Scan'],
+            ] as const
+          ).map(([mKey, mLabel]) => (
+            <button
+              key={mKey}
+              type="button"
+              onClick={() => setScanMode(mKey)}
+              className={`px-2.5 py-1 rounded font-mono border cursor-pointer transition-colors ${
+                scanMode === mKey
+                  ? 'bg-[#04A84B] border-[#12DB69] text-[#FFFFFF] font-semibold'
+                  : 'bg-[#09180F] border-[#04BF55]/30 text-[#8EB89C] hover:text-[#FFFFFF]'
+              }`}
+            >
+              {mLabel}
+            </button>
+          ))}
+        </div>
+        {scanMode === 'custom' && (
+          <input
+            type="text"
+            value={customScanPath}
+            onChange={(e) => setCustomScanPath(e.target.value)}
+            placeholder="Custom path or target (e.g. C:\Users\Public or IP/domain)"
+            className="flex-1 min-w-[240px] px-2.5 py-1 rounded bg-[#09180F] border border-[#04BF55]/35 font-mono text-[#FFFFFF]"
+          />
+        )}
+      </div>
+
+      {/* Company Fleet Matrix */}
       <div className="rounded bg-[#06110A] border border-[#04BF55]/25 overflow-hidden text-xs">
         <div className="px-4 py-2.5 bg-[#0D2215] border-b border-[#04BF55]/20 font-semibold text-[#FFFFFF] flex items-center justify-between">
           <span>Company Fleet — Device-Wise Suspicious Activity &amp; Permission Scan Status</span>
@@ -994,8 +1043,17 @@ export function OrganizationEnrollmentPanel({
                     </span>
                   </div>
                   <div className="text-[10px] text-[#8EB89C]">
-                    Files Scanned: {job.filesScanned} · Threats Found: {job.threatsFound}
+                    Files/Checks: {job.filesScanned} · Threats Found: {job.threatsFound}{job.targetPath ? ` · Target: ${job.targetPath}` : ''}
                   </div>
+                  {Array.isArray(job.findings) && job.findings.length > 0 && (
+                    <div className="mt-1 space-y-1 border-t border-[#FF5252]/25 pt-1">
+                      {job.findings.slice(0, 4).map((f, idx) => (
+                        <div key={idx} className="text-[10px] text-[#FF8A8A]">
+                          [{f.severity || 'HIGH'}] {f.threatName || 'Threat'} — {f.filePath || ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}

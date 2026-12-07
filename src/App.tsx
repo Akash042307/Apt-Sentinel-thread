@@ -1529,9 +1529,11 @@ function SocWorkspace() {
           {activeSection === 'apt-investigation' && (
             <AptInvestigationView
               investigations={viewInvestigations}
+              detections={viewDetections}
               events={viewEvents}
               userRole={currentUser.role}
               onEscalateAptIncident={handleEscalateAptIncident}
+              onCreateIncidentFromDetection={handleCreateIncidentFromDetection}
             />
           )}
 

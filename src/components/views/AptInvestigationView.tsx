@@ -1,22 +1,26 @@
 import { useEffect, useState } from 'react';
 import { GitBranch, Clock, ShieldAlert } from 'lucide-react';
 import { GeminiAssistantPanel } from '../GeminiAssistantPanel.tsx';
-import type { AptInvestigationRecord, AptTimelineStep, SecurityEventRecord, UserRole } from '../../types/soc.ts';
+import type { AptInvestigationRecord, AptTimelineStep, DetectionRecord, SecurityEventRecord, UserRole } from '../../types/soc.ts';
 import { fetchAptTimeline } from '../../lib/socStore.ts';
 import { APT_STAGES } from '../../../server/mitreCatalog.ts';
 
 interface AptInvestigationViewProps {
   investigations: AptInvestigationRecord[];
+  detections?: DetectionRecord[];
   events?: SecurityEventRecord[];
   userRole: UserRole;
   onEscalateAptIncident: (inv: AptInvestigationRecord) => Promise<void>;
+  onCreateIncidentFromDetection?: (det: DetectionRecord) => Promise<void>;
 }
 
 export function AptInvestigationView({
   investigations,
+  detections = [],
   events = [],
   userRole,
   onEscalateAptIncident,
+  onCreateIncidentFromDetection,
 }: AptInvestigationViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(investigations[0]?.id || null);
   const [timeline, setTimeline] = useState<AptTimelineStep[]>([]);
@@ -62,7 +66,10 @@ export function AptInvestigationView({
         <div className="text-xs font-semibold text-[#FFFFFF]">APT Kill-Chain Stage Coverage</div>
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-11 gap-2">
           {APT_STAGES.map((stage) => {
-            const hit = selected?.stages.includes(stage);
+            const hit =
+              Boolean(selected?.stages.includes(stage)) ||
+              detections.some((d) => (d.mitreTactic || '').toLowerCase() === stage.toLowerCase()) ||
+              events.some((ev) => (ev.mitreTactic || '').toLowerCase() === stage.toLowerCase());
             return (
               <div
                 key={stage}
@@ -220,6 +227,75 @@ export function AptInvestigationView({
           )}
         </div>
       )}
+
+      {/* Live Individual & Scan-Triggered APT / Threat Detections */}
+      <div className="p-5 rounded-md bg-[#09180F] border border-[#04BF55]/25 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-[#FFFFFF]">
+              Live Threat &amp; APT Detections ({detections.length})
+            </h2>
+            <p className="text-[11px] text-[#8EB89C]">
+              Every security detection from host/device scans, live monitoring, ML anomaly scoring, and detection rules appears here immediately.
+            </p>
+          </div>
+        </div>
+        {detections.length === 0 ? (
+          <div className="p-6 rounded bg-[#0D2215]/70 border border-[#04BF55]/20 text-center text-xs text-[#8EB89C]">
+            No threat or APT detections recorded yet. Run a Device Scan or Send Test Event to verify live detection correlation.
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-h-96 overflow-y-auto">
+            {detections.map((det) => (
+              <div
+                key={det.id}
+                className="p-3.5 rounded bg-[#0D2215] border border-[#04BF55]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-mono">
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        det.severity === 'critical'
+                          ? 'bg-[#FF5252]/20 text-[#FF8A8A]'
+                          : det.severity === 'high'
+                            ? 'bg-[#FB923C]/20 text-[#FDBA74]'
+                            : det.severity === 'medium'
+                              ? 'bg-[#FACC15]/15 text-[#FDE047]'
+                              : 'bg-[#04BF55]/20 text-[#12DB69]'
+                      }`}
+                    >
+                      {det.severity}
+                    </span>
+                    <span className="font-bold text-[#FFFFFF]">{det.threatCategory}</span>
+                    <span className="text-[#12DB69]">Risk {det.riskScore}/100</span>
+                    {det.mitreTechniqueId && (
+                      <span className="text-[#38BDF8]">
+                        {det.mitreTactic || 'ATT&CK'} ({det.mitreTechniqueId})
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[#EBF5EE]">{det.explanation}</div>
+                  <div className="text-[11px] font-mono text-[#8EB89C]">
+                    Host: <span className="text-[#FFFFFF]">{det.hostname}</span>
+                    {det.sourceIp ? ` · Src: ${det.sourceIp}` : ''}
+                    {det.destIp ? ` → Dst: ${det.destIp}` : ''}
+                    {' · '}Engine: {det.engineType} · {(det.detectedAtIso || '').replace('T', ' ').slice(0, 19)}
+                  </div>
+                </div>
+                {canMutate && onCreateIncidentFromDetection && (
+                  <button
+                    type="button"
+                    onClick={() => void onCreateIncidentFromDetection(det)}
+                    className="px-3 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Open Incident
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
