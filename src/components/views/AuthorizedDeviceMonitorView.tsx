@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
 import { armAlertAudio, playThreatAlertTone, startCriticalSiren, stopCriticalSiren } from '../../lib/alertAudio.ts';
-import { getJwtToken } from '../../lib/http.ts';
+import { getBackendOrigin, getJwtToken, getWsBaseUrl } from '../../lib/http.ts';
 import type { UserRole } from '../../types/soc.ts';
 
 interface MonitoredDevice {
@@ -177,8 +177,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
   // Live WebSocket subscription for real-time alerts & HIGH/CRITICAL sound/siren
   useEffect(() => {
     const token = getJwtToken();
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/monitoring${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const wsUrl = `${getWsBaseUrl()}/ws/monitoring${token ? `?token=${encodeURIComponent(token)}` : ''}`;
     let ws: WebSocket | null = null;
     try {
       ws = new WebSocket(wsUrl);
@@ -332,7 +331,7 @@ export function AuthorizedDeviceMonitorView({ userRole }: { userRole: UserRole }
   };
 
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) || devices[0] || null;
-  const backendOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
+  const backendOrigin = getBackendOrigin();
 
   return (
     <div className="space-y-6">

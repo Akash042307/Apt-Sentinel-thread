@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
+import { getBackendOrigin } from '../../lib/http.ts';
 import type { UserRole } from '../../types/soc.ts';
 
 interface EnrollmentRequestItem {
@@ -159,7 +160,7 @@ export function OrganizationEnrollmentPanel({
           monitoring_permissions: invitePerms,
         }),
       });
-      const originHost = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
+      const originHost = getBackendOrigin();
       const cmd = `python backend/agent/windows_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
       const linuxCmd = `python3 backend/agent/linux_endpoint_agent.py --server ${originHost} --enroll-code ${res.invite.inviteCode} --department "${res.invite.department}"`;
       setIssuedCode(res.invite.inviteCode || null);

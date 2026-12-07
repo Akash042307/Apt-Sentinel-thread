@@ -7,7 +7,7 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import { clearApiTokens, safeFetchJson } from './lib/apiClient.ts';
-import { API_BASE_URL } from './lib/http.ts';
+import { API_BASE_URL, buildApiUrl, getBackendOrigin } from './lib/http.ts';
 import { firebaseAuth } from './lib/firebase.ts';
 import {
   completeFirebasePhoneSignIn,
@@ -344,6 +344,8 @@ function SocWorkspace() {
   // Restore authenticated session via Firebase Auth (primary) or FastAPI JWT fallback
   useEffect(() => {
     let active = true;
+    // Pre-warm remote backend (e.g. Render free tier) while operator interacts with Login screen
+    void fetch(buildApiUrl('/api/health')).catch(() => undefined);
     void consumeFirebaseRedirectResult();
     const unsubscribe = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       if (!active) return;
@@ -1102,7 +1104,7 @@ function SocWorkspace() {
     });
     const endpointId = data.device?.id || targetHostname;
     const token = data.agentToken || '';
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const origin = getBackendOrigin();
     const downloadUrl = `${origin}/api/agent/download?device_uid=${encodeURIComponent(endpointId)}&token=${encodeURIComponent(token)}`;
     if (currentUser.role !== 'Read-Only Viewer') {
       await recordAuditLog({

@@ -18,7 +18,7 @@ export function clearStoredToken(): void {
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 45000,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -110,7 +110,7 @@ export async function exchangeFirebaseToken(
       display_name: options?.display_name,
       phone_number: options?.phone_number,
     },
-    { timeout: 4500 },
+    { timeout: 35000 },
   );
   setStoredToken(data.access_token);
   return data;

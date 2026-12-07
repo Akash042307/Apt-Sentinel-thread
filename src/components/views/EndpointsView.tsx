@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, Check, Copy, Download, Laptop, Plus, RefreshCw, Search, Server, ShieldAlert, Terminal } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
+import { getBackendOrigin } from '../../lib/http.ts';
 import { MultiEndpointMonitoringPanel } from './MultiEndpointMonitoringPanel.tsx';
 import { OrganizationEnrollmentPanel } from './OrganizationEnrollmentPanel.tsx';
 import type { EnrolledComputerInfo, HostScanResult, WazuhSyncResult } from '../../App.tsx';
@@ -214,7 +215,7 @@ export function EndpointsView({
     : [];
   const hostIncidents = selected ? incidents.filter((i) => i.endpointId === selected.id) : [];
 
-  const appOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://your-apt-sentinel-url';
+  const appOrigin = getBackendOrigin();
 
   const wazuhWebhookConfig = `<!-- Add to Wazuh Manager /var/ossec/etc/ossec.conf -->
 <integration>

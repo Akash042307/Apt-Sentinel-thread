@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Download, Play, Plug, RefreshCw, Shield, ShieldCheck, Terminal, Users, AlertCircle } from 'lucide-react';
 import { safeFetchJson } from '../../lib/apiClient.ts';
-import { API_BASE_URL, getJwtToken } from '../../lib/http.ts';
+import { API_BASE_URL, getBackendOrigin, getJwtToken } from '../../lib/http.ts';
 import { EnterpriseGovernancePanel } from './EnterpriseGovernancePanel.tsx';
 import MagicBento, {
   BentoAutomationVisual,
@@ -436,9 +436,9 @@ sudo bash deployment/install_ubuntu_tools.sh
 #      - /usr/local/zeek/logs/current/{notice.log,dns.log} (Zeek)
 
 # 3. Direct Webhook / Collector API Endpoints:
-#    POST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/wazuh/alerts
-#    POST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/suricata/ingest
-#    POST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/zeek/ingest`}</pre>
+#    POST ${getBackendOrigin()}/api/wazuh/alerts
+#    POST ${getBackendOrigin()}/api/suricata/ingest
+#    POST ${getBackendOrigin()}/api/zeek/ingest`}</pre>
           </div>
         </div>
       )}
