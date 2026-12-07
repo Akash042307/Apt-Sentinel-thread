@@ -63,7 +63,7 @@ if (Test-Path (Join-Path $Root "server\mitreCatalog.ts")) {
 }
 
 # 3. render-backend: pure Python FastAPI backend + ML + YARA + DB schemas (secrets/DB excluded)
-$RenderFiles = @("render.yaml", "docker-compose.yml")
+$RenderFiles = @("render.yaml", "docker-compose.yml", "requirements.txt", "Procfile")
 foreach ($f in $RenderFiles) {
     $src = Join-Path $Root $f
     if (Test-Path $src) { Copy-Item -Force $src (Join-Path $RenderDir $f) }
