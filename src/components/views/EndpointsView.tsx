@@ -81,6 +81,8 @@ interface EndpointsViewProps {
   detections: DetectionRecord[];
   incidents: IncidentRecord[];
   userRole: UserRole;
+  refreshNonce?: number;
+  onRefreshFleet?: () => Promise<void> | void;
   onScanRuntimeHost: () => Promise<HostScanResult>;
   onSyncWazuhAgents: (params: { baseUrl?: string; username?: string; password?: string }) => Promise<WazuhSyncResult>;
   onChangeEndpointStatus: (endpointId: string, status: EndpointRecord['status']) => Promise<void>;
@@ -93,6 +95,8 @@ export function EndpointsView({
   detections,
   incidents,
   userRole,
+  refreshNonce = 0,
+  onRefreshFleet,
   onScanRuntimeHost,
   onSyncWazuhAgents,
   onChangeEndpointStatus,
@@ -102,6 +106,8 @@ export function EndpointsView({
   const [showSetup, setShowSetup] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingIsolation, setPendingIsolation] = useState<EndpointRecord | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionMessage, setActionMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Live Runtime Host Scan state
   const [scanningHost, setScanningHost] = useState(false);
@@ -123,7 +129,7 @@ export function EndpointsView({
   const [ipError, setIpError] = useState<string | null>(null);
   const [investigatingIp, setInvestigatingIp] = useState(false);
 
-  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'Security Analyst'].includes(userRole);
+  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'CEO', 'IT Manager'].includes(userRole);
   const canCreate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
   const selected = endpoints.find((e) => e.id === selectedId) || endpoints[0] || null;
 
@@ -273,6 +279,14 @@ NET START WazuhSvc`;
           )}
           <button
             type="button"
+            onClick={() => void onRefreshFleet?.()}
+            className="cyber-btn-tactile inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md bg-[#09180F] hover:bg-[#0D2215] text-[#12DB69] border border-[#04BF55]/30 hover:border-[#12DB69] whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh Fleet
+          </button>
+          <button
+            type="button"
             onClick={() => setShowSetup((v) => !v)}
             className="cyber-btn-tactile inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md bg-[#09180F] hover:bg-[#04A84B] text-[#FFFFFF] border border-[#04BF55]/30 hover:border-[#12DB69] whitespace-nowrap transition-colors"
           >
@@ -281,6 +295,18 @@ NET START WazuhSvc`;
           </button>
         </div>
       </div>
+
+      {actionMessage && (
+        <div
+          className={`p-3 rounded-md border text-xs font-mono ${
+            actionMessage.kind === 'ok'
+              ? 'bg-[#04BF55]/15 border-[#04BF55]/45 text-[#12DB69]'
+              : 'bg-[#FF5252]/15 border-[#FF5252]/45 text-[#FF8A8A]'
+          }`}
+        >
+          {actionMessage.text}
+        </div>
+      )}
 
       {lastScan && (
         <div className="p-4 rounded-md bg-[#09180F] border border-[#04BF55]/45 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
@@ -302,6 +328,8 @@ NET START WazuhSvc`;
 
       <OrganizationEnrollmentPanel
         userRole={userRole}
+        refreshNonce={refreshNonce}
+        onRefreshFleet={onRefreshFleet}
         onSelectEndpoint={(epId) => setSelectedId(epId)}
       />
 
@@ -558,18 +586,49 @@ NET START WazuhSvc`;
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      void onChangeEndpointStatus(selected.id, selected.status === 'disabled' ? 'active' : 'disabled')
-                    }
-                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-[#0D2215] hover:bg-[#163823] text-[#FACC15] border border-[#FACC15]/35 whitespace-nowrap transition-colors"
+                    disabled={actionBusy}
+                    onClick={async () => {
+                      setActionBusy(true);
+                      setActionMessage(null);
+                      try {
+                        const nextSt = selected.status === 'disabled' ? 'active' : 'disabled';
+                        await onChangeEndpointStatus(selected.id, nextSt);
+                        setActionMessage({ kind: 'ok', text: `Updated ${selected.hostname} status to ${nextSt}.` });
+                      } catch (err) {
+                        setActionMessage({
+                          kind: 'err',
+                          text: err instanceof Error ? err.message : 'Unable to update device status.',
+                        });
+                      } finally {
+                        setActionBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-[#0D2215] hover:bg-[#163823] disabled:opacity-50 text-[#FACC15] border border-[#FACC15]/35 whitespace-nowrap transition-colors cursor-pointer"
                   >
                     {selected.status === 'disabled' ? 'Enable' : 'Disable'}
                   </button>
                   {onRemoveEndpoint && (
                     <button
                       type="button"
-                      onClick={() => void onRemoveEndpoint(selected.id)}
-                      className="px-3 py-1.5 text-xs font-semibold rounded-md bg-[#0D2215] hover:bg-[#FF5252]/20 text-[#FF8A8A] border border-[#FF5252]/35 whitespace-nowrap transition-colors"
+                      disabled={actionBusy}
+                      onClick={async () => {
+                        setActionBusy(true);
+                        setActionMessage(null);
+                        try {
+                          const removedHost = selected.hostname;
+                          await onRemoveEndpoint(selected.id);
+                          setSelectedId(null);
+                          setActionMessage({ kind: 'ok', text: `Removed ${removedHost} from fleet.` });
+                        } catch (err) {
+                          setActionMessage({
+                            kind: 'err',
+                            text: err instanceof Error ? err.message : 'Unable to remove device.',
+                          });
+                        } finally {
+                          setActionBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-md bg-[#0D2215] hover:bg-[#FF5252]/20 disabled:opacity-50 text-[#FF8A8A] border border-[#FF5252]/35 whitespace-nowrap transition-colors cursor-pointer"
                     >
                       Remove
                     </button>
@@ -754,12 +813,29 @@ NET START WazuhSvc`;
               </button>
               <button
                 type="button"
+                disabled={actionBusy}
                 onClick={async () => {
                   const target = pendingIsolation;
                   setPendingIsolation(null);
-                  await onChangeEndpointStatus(target.id, target.status === 'isolated' ? 'active' : 'isolated');
+                  setActionBusy(true);
+                  setActionMessage(null);
+                  try {
+                    const nextSt = target.status === 'isolated' ? 'active' : 'isolated';
+                    await onChangeEndpointStatus(target.id, nextSt);
+                    setActionMessage({
+                      kind: 'ok',
+                      text: `${target.hostname} is now ${nextSt === 'isolated' ? 'ISOLATED' : 'ACTIVE (restored)'}.`,
+                    });
+                  } catch (err) {
+                    setActionMessage({
+                      kind: 'err',
+                      text: err instanceof Error ? err.message : 'Host isolation failed.',
+                    });
+                  } finally {
+                    setActionBusy(false);
+                  }
                 }}
-                className="cyber-btn-tactile px-4 py-2 text-xs font-semibold rounded-md bg-[#04A84B] hover:bg-[#05C257] text-[#FFFFFF]"
+                className="cyber-btn-tactile px-4 py-2 text-xs font-semibold rounded-md bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF]"
               >
                 Confirm {pendingIsolation.status === 'isolated' ? 'Restore Host' : 'Isolate Host'}
               </button>

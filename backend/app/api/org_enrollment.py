@@ -326,9 +326,12 @@ async def create_org_enrollment_invite(
 async def create_endpoint_enrollment_code(
     payload: InviteEnrollmentPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    role_name = current_user.role.name if current_user.role else ""
+    if role_name not in ("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager"):
+        payload.auto_connect_on_accept = False
     return _create_invite_code_row(payload, request, current_user, db)
 
 
@@ -336,11 +339,15 @@ async def create_endpoint_enrollment_code(
 async def create_endpoint_pairing_code(
     payload: InviteEnrollmentPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst")),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    # Pairing requests sent from the dashboard auto-connect as soon as the target device accepts (unless overridden)
-    if "auto_connect_on_accept" not in payload.model_fields_set:
+    role_name = current_user.role.name if current_user.role else ""
+    is_super_admin = role_name in ("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")
+    if not is_super_admin:
+        # Non-admin users can send connection requests, but ONLY Super Login / Admin can accept/approve them
+        payload.auto_connect_on_accept = False
+    elif "auto_connect_on_accept" not in payload.model_fields_set:
         payload.auto_connect_on_accept = True
     return _create_invite_code_row(payload, request, current_user, db)
 
@@ -953,7 +960,7 @@ async def _reject_enrollment_row(
 async def approve_endpoint_post(
     payload: EnrollmentDecisionPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     if not payload.enrollment_uid:
@@ -965,7 +972,7 @@ async def approve_endpoint_post(
 async def reject_endpoint_post(
     payload: EnrollmentDecisionPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     if not payload.enrollment_uid:
@@ -977,7 +984,7 @@ async def reject_endpoint_post(
 async def revoke_endpoint_post(
     payload: RevokeEndpointBody,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     dev = (
@@ -1036,7 +1043,7 @@ async def approve_org_enrollment(
     payload: EnrollmentDecisionPayload,
     request: Request,
     x_claim_secret_hint: Optional[str] = Header(default=None),
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return await _approve_enrollment_row(enrollment_uid, payload, request, current_user, db)
@@ -1047,7 +1054,7 @@ async def reject_org_enrollment(
     enrollment_uid: str,
     payload: EnrollmentDecisionPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return await _reject_enrollment_row(enrollment_uid, payload, request, current_user, db)
@@ -1466,7 +1473,7 @@ async def update_endpoint_monitoring_permissions(
     endpoint_id: str,
     payload: UpdateEndpointPermissionsPayload,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "IT Operator", "Security Analyst", "CEO", "IT Manager")),
+    current_user: User = Depends(require_roles("Super Administrator", "Company Owner", "Security Administrator", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     dev = (

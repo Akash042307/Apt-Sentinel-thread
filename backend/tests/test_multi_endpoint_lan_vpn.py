@@ -408,3 +408,80 @@ def test_target_device_accept_connects_and_standalone_telemetry_valid() -> None:
     )
     assert rej.status_code == 200
     assert rej.json()["enrollment"]["status"] == "REJECTED"
+
+
+def test_analyst_cannot_accept_isolate_or_delete_and_admin_delete_cascades_cleanly() -> None:
+    client = TestClient(app)
+    admin_hdrs = _setup_admin(client)
+
+    # Create a regular non-admin user (Security Analyst)
+    suffix = secrets.token_hex(4)
+    u_email = f"analyst_{suffix}@example.com"
+    u_pass = f"AnalystPass!{suffix}"
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": f"analyst_{suffix}", "email": u_email, "full_name": "Regular User", "password": u_pass},
+    )
+    assert reg.status_code in (200, 201), reg.text
+    with SessionLocal() as db:
+        u = db.query(User).filter(User.email == u_email).first()
+        r = db.query(Role).filter(Role.name == "Security Analyst").first()
+        if u and r:
+            u.role_id = r.id
+            db.commit()
+    u_login = client.post("/api/auth/login", json={"email": u_email, "password": u_pass})
+    user_hdrs = {"Authorization": f"Bearer {u_login.json()['access_token']}"}
+
+    # 1. User CAN send a pairing request, and auto_connect_on_accept is forced False so Admin must accept
+    req_u = client.post(
+        "/api/endpoints/pairing-code",
+        headers=user_hdrs,
+        json={"hostname": "USER-PC-01", "auto_connect_on_accept": True},
+    )
+    assert req_u.status_code == 200, req_u.text
+    assert req_u.json()["invite"]["autoConnectOnAccept"] is False
+    code_u = req_u.json()["invite"]["inviteCode"]
+
+    acc_u = client.post(
+        "/api/endpoints/pairing/accept",
+        json={"enrollment_code": code_u, "hostname": "USER-PC-01", "lan_ip": "192.168.1.88", "user_consented": True},
+    )
+    assert acc_u.status_code == 201
+    assert acc_u.json()["status"] == "PENDING_ADMIN_APPROVAL"
+    enr_uid = acc_u.json()["enrollment"]["enrollmentUid"]
+
+    # 2. Regular User CANNOT approve/accept the pending request (403)
+    bad_approve = client.post(
+        f"/api/endpoints/enrollment-requests/{enr_uid}/approve",
+        headers=user_hdrs,
+        json={},
+    )
+    assert bad_approve.status_code == 403
+
+    # 3. Super Admin approves -> device connects
+    ok_approve = client.post(
+        f"/api/endpoints/enrollment-requests/{enr_uid}/approve",
+        headers=admin_hdrs,
+        json={},
+    )
+    assert ok_approve.status_code == 200
+    ep_id = ok_approve.json()["endpointId"]
+
+    # 4. Regular User CANNOT isolate or remove device (403)
+    assert client.patch(f"/api/devices/{ep_id}/status", headers=user_hdrs, json={"status": "isolated"}).status_code == 403
+    assert client.delete(f"/api/devices/{ep_id}", headers=user_hdrs).status_code == 403
+
+    # 5. Admin CAN isolate & restore cleanly (200)
+    iso = client.patch(f"/api/devices/{ep_id}/status", headers=admin_hdrs, json={"status": "isolated"})
+    assert iso.status_code == 200, iso.text
+    assert iso.json()["device"]["heartbeatState"] == "ISOLATED"
+
+    rest = client.patch(f"/api/devices/{ep_id}/status", headers=admin_hdrs, json={"status": "active"})
+    assert rest.status_code == 200, rest.text
+    assert rest.json()["device"]["status"] == "active"
+
+    # 6. Admin runs scan then removes device -> deletes cleanly with zero FK IntegrityError (200)
+    assert client.post(f"/api/endpoints/{ep_id}/universal-scan", headers=admin_hdrs, json={}).status_code == 200
+    rem = client.delete(f"/api/devices/{ep_id}", headers=admin_hdrs)
+    assert rem.status_code == 200, rem.text
+    assert rem.json()["deletedId"] == ep_id

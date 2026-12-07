@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = Field(default=120, alias="RATE_LIMIT_PER_MINUTE")
     agent_ingest_key: str = Field(default="", alias="AGENT_INGEST_KEY")
     endpoint_heartbeat_stale_seconds: int = Field(default=45, alias="ENDPOINT_HEARTBEAT_STALE_SECONDS")
-    endpoint_heartbeat_timeout_seconds: int = Field(default=120, alias="ENDPOINT_HEARTBEAT_TIMEOUT_SECONDS")
+    endpoint_heartbeat_timeout_seconds: int = Field(default=240, alias="ENDPOINT_HEARTBEAT_TIMEOUT_SECONDS")
 
     # Security Integrations
     wazuh_api_url: str = Field(default="", alias="WAZUH_API_URL")

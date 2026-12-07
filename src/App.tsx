@@ -35,6 +35,7 @@ import {
 import {
   addIncidentNote,
   createIncident,
+  deleteEndpoint,
   ensureUserProfile,
   makeSafeId,
   persistAptInvestigation,
@@ -43,6 +44,7 @@ import {
   recordAuditLog,
   seedBaselineDemoEnvironment,
   subscribeOrgCollection,
+  updateEndpointStatus,
   updateIncidentFields,
   upsertEndpoint,
   upsertThreatIoc,
@@ -187,6 +189,7 @@ function SocWorkspace() {
   const [srvEvents, setSrvEvents] = useState<SecurityEventRecord[]>([]);
   const [srvDetections, setSrvDetections] = useState<DetectionRecord[]>([]);
   const [srvInvestigations, setSrvInvestigations] = useState<AptInvestigationRecord[]>([]);
+  const [fleetRefreshNonce, setFleetRefreshNonce] = useState(0);
 
   const endpoints = mergeById(srvEndpoints, fsEndpoints, 150);
   const events = mergeById(srvEvents, fsEvents, 200);
@@ -436,6 +439,38 @@ function SocWorkspace() {
     return () => unsubs.forEach((u) => u());
   }, [currentUser?.uid]);
 
+  const refreshFleetData = useCallback(async () => {
+    const epQuery = selectedEndpointId !== 'all' ? `?endpoint_id=${encodeURIComponent(selectedEndpointId)}` : '';
+    try {
+      const [epRes, stateRes] = await Promise.all([
+        safeFetchJson<{ endpoints?: EndpointRecord[] }>('/api/endpoints').catch(() => null),
+        safeFetchJson<{
+          endpoints?: EndpointRecord[];
+          events?: SecurityEventRecord[];
+          detections?: DetectionRecord[];
+          investigations?: Array<{ investigation?: AptInvestigationRecord; steps?: AptTimelineStep[] }>;
+        }>(`/api/telemetry/state${epQuery}`).catch(() => null),
+      ]);
+      if (epRes && Array.isArray(epRes.endpoints)) {
+        setSrvEndpoints(epRes.endpoints);
+      } else if (stateRes && selectedEndpointId === 'all' && Array.isArray(stateRes.endpoints)) {
+        setSrvEndpoints(stateRes.endpoints);
+      }
+      if (stateRes) {
+        if (Array.isArray(stateRes.events)) setSrvEvents(stateRes.events);
+        if (Array.isArray(stateRes.detections)) setSrvDetections(stateRes.detections);
+        if (Array.isArray(stateRes.investigations)) {
+          setSrvInvestigations(
+            stateRes.investigations.map((entry) => entry.investigation).filter(Boolean) as AptInvestigationRecord[],
+          );
+        }
+      }
+      setFleetRefreshNonce((n) => n + 1);
+    } catch {
+      // handled cleanly
+    }
+  }, [selectedEndpointId]);
+
   // Initial backend status + Python ML metrics + Configurable Rules + Wazuh status + Demo scenarios + Live Telemetry State
   useEffect(() => {
     if (!currentUser) return;
@@ -520,16 +555,61 @@ function SocWorkspace() {
             setBannerError(err.message);
           }
         });
-      void safeFetchJson<{ endpoints?: EndpointRecord[] }>('/api/endpoints')
-        .then((res) => {
-          if (Array.isArray(res.endpoints)) setSrvEndpoints(res.endpoints);
-        })
-        .catch(() => undefined);
+      void refreshFleetData();
     };
     loadSystem();
-    const sysTimer = window.setInterval(loadSystem, 15000);
+    const sysTimer = window.setInterval(loadSystem, 10000);
     return () => window.clearInterval(sysTimer);
-  }, [currentUser?.uid]);
+  }, [currentUser?.uid, refreshFleetData]);
+
+  // Keep any device paired in this browser ONLINE via background heartbeat
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sendLocalDeviceHeartbeat = () => {
+      try {
+        const raw = window.localStorage.getItem('apt_sentinel_paired_device');
+        if (!raw) return;
+        const paired = JSON.parse(raw) as {
+          endpointId?: string;
+          agentToken?: string;
+          deviceName?: string;
+          lanIp?: string;
+          osVersion?: string;
+        };
+        if (!paired?.endpointId || !paired?.agentToken) return;
+        void fetch(buildApiUrl('/api/endpoints/heartbeat'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Agent-Token': paired.agentToken,
+          },
+          body: JSON.stringify({
+            endpoint_id: paired.endpointId,
+            device_name: paired.deviceName || 'Paired-Device',
+            hostname: paired.deviceName || 'Paired-Device',
+            lan_ip: paired.lanIp || '127.0.0.1',
+            os_version: paired.osVersion || 'Browser Session',
+            ip_addresses: [paired.lanIp || '127.0.0.1'],
+            agent_version: 'APT-Sentinel-WebPair-2.2',
+            cpu_usage: 5.0,
+            memory_usage: 24.0,
+            disk_usage: 18.0,
+          }),
+        })
+          .then((r) => {
+            if (r.status === 401 || r.status === 403 || r.status === 404) {
+              window.localStorage.removeItem('apt_sentinel_paired_device');
+            }
+          })
+          .catch(() => undefined);
+      } catch {
+        // ignore storage errors
+      }
+    };
+    sendLocalDeviceHeartbeat();
+    const hbTimer = window.setInterval(sendLocalDeviceHeartbeat, 25000);
+    return () => window.clearInterval(hbTimer);
+  }, []);
 
   // Backend-backed endpoint filtering when user switches the Global Endpoint Selector
   useEffect(() => {
@@ -691,14 +771,14 @@ function SocWorkspace() {
             setMlMetrics(parsed.payload as MlModelMetrics);
           } else if (
             parsed.type === 'ENROLLMENT_APPROVED' ||
+            parsed.type === 'ENROLLMENT_REQUESTED' ||
+            parsed.type === 'ENROLLMENT_REJECTED' ||
             parsed.type === 'ENDPOINT_REVOKED' ||
-            parsed.type === 'DEVICE_REGISTERED'
+            parsed.type === 'ENDPOINT_REMOVED' ||
+            parsed.type === 'DEVICE_REGISTERED' ||
+            parsed.type === 'SCAN_PROGRESS'
           ) {
-            void safeFetchJson<{ endpoints?: EndpointRecord[] }>('/api/endpoints')
-              .then((res) => {
-                if (Array.isArray(res.endpoints)) setSrvEndpoints(res.endpoints);
-              })
-              .catch(() => undefined);
+            void refreshFleetData();
           }
         } catch {
           // Ignore malformed frame
@@ -1472,21 +1552,36 @@ function SocWorkspace() {
               detections={detections}
               incidents={incidents}
               userRole={currentUser.role}
+              refreshNonce={fleetRefreshNonce}
+              onRefreshFleet={refreshFleetData}
               onScanRuntimeHost={handleScanRuntimeHost}
               onSyncWazuhAgents={handleSyncWazuhAgents}
               onChangeEndpointStatus={async (epId, status) => {
-                await api.patch(`/api/devices/${encodeURIComponent(epId)}/status`, { status });
+                await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}/status`, {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ status }),
+                });
+                await updateEndpointStatus(epId, status).catch(() => undefined);
+                const nextHbState: EndpointRecord['heartbeatState'] =
+                  status === 'isolated' ? 'ISOLATED' : status === 'disabled' || status === 'offline' ? 'OFFLINE' : status === 'stale' ? 'STALE' : 'ONLINE';
                 setSrvEndpoints((prev) =>
-                  prev.map((ep) => (ep.id === epId ? { ...ep, status } : ep)),
+                  prev.map((ep) => (ep.id === epId ? { ...ep, status, heartbeatState: nextHbState } : ep)),
                 );
+                setFsEndpoints((prev) =>
+                  prev.map((ep) => (ep.id === epId ? { ...ep, status, heartbeatState: nextHbState } : ep)),
+                );
+                await refreshFleetData();
               }}
               onRemoveEndpoint={async (epId) => {
-                await api.delete(`/api/devices/${encodeURIComponent(epId)}`);
+                await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}`, { method: 'DELETE' });
+                await deleteEndpoint(epId).catch(() => undefined);
                 setSrvEndpoints((prev) => prev.filter((ep) => ep.id !== epId));
                 setFsEndpoints((prev) => prev.filter((ep) => ep.id !== epId));
                 if (selectedEndpointId === epId) {
                   setSelectedEndpointId('all');
                 }
+                await refreshFleetData();
               }}
             />
           )}

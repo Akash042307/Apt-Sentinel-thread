@@ -149,6 +149,20 @@ export function PairDeviceScreen({
         if (!cancelled && res.status === 'APPROVED' && res.agent_token && res.endpoint_id) {
           setLiveToken(res.agent_token);
           setLiveEndpointId(res.endpoint_id);
+          try {
+            window.localStorage.setItem(
+              'apt_sentinel_paired_device',
+              JSON.stringify({
+                endpointId: res.endpoint_id,
+                agentToken: res.agent_token,
+                deviceName: deviceName.trim() || 'Target-Device',
+                lanIp: localIpInput.trim() || detectedIp || '127.0.0.1',
+                osVersion: `${browserInfo.osVersion} (${browserInfo.tz})`,
+              }),
+            );
+          } catch {
+            // ignore storage errors
+          }
           setAcceptedResult((prev) =>
             prev ? { ...prev, connected: true, status: 'APPROVED', endpointId: res.endpoint_id } : prev,
           );

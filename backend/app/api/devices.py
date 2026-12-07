@@ -15,8 +15,24 @@ from ..core.database import get_db
 from ..core.rate_limit import rate_limit
 from ..core.security import get_current_user, require_roles, verify_ingest_key
 from ..integrations.wazuh import get_wazuh_status_snapshot
-from ..models.entities import Device, SecurityAlert, SystemMetric, User
+from ..models.entities import (
+    Detection,
+    Device,
+    DeviceEnrollmentRequest,
+    EndpointHeartbeat,
+    EndpointPermissionRequest,
+    FirewallAction,
+    MlPrediction,
+    NetworkEvent,
+    SecurityAlert,
+    SecurityScanJob,
+    SystemMetric,
+    TelemetryRecord,
+    User,
+)
 from ..services.audit_service import record_audit_log
+from ..services.usb_security_service import security_events_ws
+from ..services.websocket_bridge import broadcast_security_event_both
 from ..websocket.manager import ws_manager
 
 router = APIRouter(prefix="/api/devices", tags=["Devices"])
@@ -362,11 +378,11 @@ def get_device(
 
 
 @router.patch("/{device_id}/status")
-def update_device_status(
+async def update_device_status(
     device_id: str,
     payload: DeviceStatusUpdateRequest,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     device = db.query(Device).filter(Device.device_uid == device_id).first()
@@ -378,7 +394,7 @@ def update_device_status(
     device.status = payload.status
     if payload.status == "disabled":
         device.is_authorized = False
-    elif payload.status == "active":
+    elif payload.status in ("active", "isolated"):
         device.is_authorized = True
     db.commit()
     db.refresh(device)
@@ -387,14 +403,26 @@ def update_device_status(
         db,
         actor_user_id=current_user.id,
         actor_name=current_user.full_name,
-        actor_role=current_user.role.name,
+        actor_role=current_user.role.name if current_user.role else "Admin",
         action="DEVICE_STATUS_UPDATED",
         target_type="device",
         target_id=device.device_uid,
         details=f"Set device {device.hostname} status to {payload.status}.",
         ip_address=request.client.host if request.client else None,
     )
-    return {"device": serialize_device(device)}
+    serialized = serialize_device(device)
+    await broadcast_security_event_both("telemetry:endpoint", serialized, security_events_ws)
+    await broadcast_security_event_both(
+        "endpoint_status_changed",
+        {
+            "endpoint_id": device.device_uid,
+            "hostname": device.hostname,
+            "new_status": device.status,
+            "heartbeat_state": serialized["heartbeatState"],
+        },
+        security_events_ws,
+    )
+    return {"success": True, "device": serialized}
 
 
 @router.patch("/{device_id}")
@@ -402,7 +430,7 @@ def update_device_metadata(
     device_id: str,
     payload: DeviceUpdateRequest,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     device = db.query(Device).filter(Device.device_uid == device_id).first()
@@ -439,10 +467,10 @@ def update_device_metadata(
 
 
 @router.delete("/{device_id}")
-def delete_device(
+async def delete_device(
     device_id: str,
     request: Request,
-    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     device = db.query(Device).filter(Device.device_uid == device_id).first()
@@ -453,6 +481,23 @@ def delete_device(
 
     uid = device.device_uid
     host = device.hostname
+    dev_pk = device.id
+
+    # Cleanly detach or remove child rows so FK constraints never fail on SQLite/PostgreSQL
+    db.query(EndpointHeartbeat).filter((EndpointHeartbeat.device_id == dev_pk) | (EndpointHeartbeat.endpoint_uid == uid)).delete(synchronize_session=False)
+    db.query(SystemMetric).filter(SystemMetric.device_id == dev_pk).delete(synchronize_session=False)
+    db.query(SecurityAlert).filter(SecurityAlert.device_id == dev_pk).update({SecurityAlert.device_id: None}, synchronize_session=False)
+    db.query(Detection).filter(Detection.device_id == dev_pk).update({Detection.device_id: None}, synchronize_session=False)
+    db.query(NetworkEvent).filter(NetworkEvent.device_id == dev_pk).update({NetworkEvent.device_id: None}, synchronize_session=False)
+    db.query(MlPrediction).filter(MlPrediction.device_id == dev_pk).update({MlPrediction.device_id: None}, synchronize_session=False)
+    db.query(TelemetryRecord).filter(TelemetryRecord.device_id == dev_pk).update({TelemetryRecord.device_id: None}, synchronize_session=False)
+    db.query(DeviceEnrollmentRequest).filter(DeviceEnrollmentRequest.approved_endpoint_uid == uid).update(
+        {DeviceEnrollmentRequest.approved_endpoint_uid: None}, synchronize_session=False
+    )
+    db.query(FirewallAction).filter(FirewallAction.endpoint_uid == uid).delete(synchronize_session=False)
+    db.query(SecurityScanJob).filter(SecurityScanJob.endpoint_uid == uid).delete(synchronize_session=False)
+    db.query(EndpointPermissionRequest).filter(EndpointPermissionRequest.endpoint_uid == uid).delete(synchronize_session=False)
+
     db.delete(device)
     db.commit()
 
@@ -460,13 +505,14 @@ def delete_device(
         db,
         actor_user_id=current_user.id,
         actor_name=current_user.full_name,
-        actor_role=current_user.role.name,
+        actor_role=current_user.role.name if current_user.role else "Admin",
         action="DEVICE_REMOVED",
         target_type="device",
         target_id=uid,
         details=f"Removed monitored device {host} ({uid}).",
         ip_address=request.client.host if request.client else None,
     )
+    await broadcast_security_event_both("ENDPOINT_REMOVED", {"endpointId": uid, "hostname": host}, security_events_ws)
     return {"success": True, "deletedId": uid}
 
 

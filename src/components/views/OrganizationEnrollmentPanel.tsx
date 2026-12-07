@@ -120,13 +120,16 @@ export function OrganizationEnrollmentPanel({
   userRole,
   onSelectEndpoint,
   onRefreshFleet,
+  refreshNonce = 0,
 }: {
   userRole: UserRole;
   onSelectEndpoint: (endpointId: string) => void;
-  onRefreshFleet?: () => void;
+  onRefreshFleet?: () => Promise<void> | void;
+  refreshNonce?: number;
 }) {
-  const isAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'IT Operator', 'Security Analyst', 'CEO', 'IT Manager'].includes(userRole);
-  const canOperate = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
+  const isSuperAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'CEO', 'IT Manager'].includes(userRole);
+  const canSendRequest = true;
+  const canScan = !['Read-Only Viewer', 'Device User', 'Viewer'].includes(userRole);
 
   const [summary, setSummary] = useState<OrgFleetSummary | null>(null);
   const [devices, setDevices] = useState<OrgDeviceRow[]>([]);
@@ -189,7 +192,7 @@ export function OrganizationEnrollmentPanel({
       void loadOrgData();
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [loadOrgData]);
+  }, [loadOrgData, refreshNonce]);
 
   const handleIssueInvite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,7 +214,7 @@ export function OrganizationEnrollmentPanel({
           department: inviteDept.trim() || 'General',
           os_platform: invitePlatform,
           ttl_minutes: inviteTtl,
-          auto_connect_on_accept: autoConnectOnAccept,
+          auto_connect_on_accept: isSuperAdmin ? autoConnectOnAccept : false,
           monitoring_permissions: invitePerms,
         }),
       });
@@ -227,9 +230,9 @@ export function OrganizationEnrollmentPanel({
       setIssuedCompany(res.company ? `${res.company.companyName} (${res.company.tenantUid})` : null);
       setIssuedExpiresAt(res.invite.expiresAt || null);
       setNotice(
-        autoConnectOnAccept
+        isSuperAdmin && autoConnectOnAccept
           ? `Connection request ${res.invite.inviteCode} ready! Send the Target Accept Link or CMD command — as soon as the target device clicks Accept, it connects automatically.`
-          : `Issued short-lived one-time invite ${res.invite.inviteCode}. Device user must accept consent before Admin approval.`,
+          : `Connection request ${res.invite.inviteCode} sent! After target device accepts, Super Admin approval is required to connect.`,
       );
       setInviteHost('');
       setInviteIp('');
@@ -352,7 +355,7 @@ export function OrganizationEnrollmentPanel({
   };
 
   const handleRevokeDevice = async (dev: OrgDeviceRow) => {
-    if (!isAdmin) return;
+    if (!isSuperAdmin) return;
     setBusy(true);
     setError(null);
     try {
@@ -366,7 +369,7 @@ export function OrganizationEnrollmentPanel({
       });
       setNotice(`Revoked access and disconnected device ${dev.hostname} (${dev.endpointId}).`);
       await loadOrgData();
-      onRefreshFleet?.();
+      await onRefreshFleet?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to revoke device.');
     } finally {
@@ -374,8 +377,25 @@ export function OrganizationEnrollmentPanel({
     }
   };
 
+  const handleRemoveDeviceRow = async (dev: OrgDeviceRow) => {
+    if (!isSuperAdmin) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await safeFetchJson(`/api/devices/${encodeURIComponent(dev.endpointId)}`, { method: 'DELETE' });
+      if (selectedDeviceInfo?.endpointId === dev.endpointId) setSelectedDeviceInfo(null);
+      setNotice(`Removed device ${dev.hostname} (${dev.endpointId}) from fleet.`);
+      await loadOrgData();
+      await onRefreshFleet?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove device.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSavePermissions = async () => {
-    if (!editingPermsDevice || !isAdmin) return;
+    if (!editingPermsDevice || !isSuperAdmin) return;
     setBusy(true);
     setError(null);
     try {
@@ -416,8 +436,13 @@ export function OrganizationEnrollmentPanel({
             Secure Pairing Enrollment, Device Info &amp; Authorized Security Scanning
           </h2>
           <p className="text-xs text-[#8EB89C] mt-0.5">
-            Step 1: Generate pairing code &amp; run CMD agent → Step 2: Owner consent &amp; Admin approval → Step 3: Live device info &amp; authorized security scanning.
+            Step 1: Send connection request / pairing code → Step 2: {isSuperAdmin ? 'Super Admin accepts & approves' : 'Waiting for Super Admin acceptance'} → Step 3: Live device info &amp; security scanning.
           </p>
+          <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0D2215] border border-[#04BF55]/30 text-[10px] font-mono">
+            <span className={isSuperAdmin ? 'text-[#12DB69] font-bold' : 'text-[#FDE047] font-bold'}>
+              {isSuperAdmin ? `Admin Role (${userRole}): Can Accept Requests, Isolate & Remove` : `User Role (${userRole}): Can Send Requests · Super Admin Approval Required`}
+            </span>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -430,7 +455,10 @@ export function OrganizationEnrollmentPanel({
           </button>
           <button
             type="button"
-            onClick={() => void loadOrgData()}
+            onClick={() => {
+              void loadOrgData();
+              void onRefreshFleet?.();
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono bg-[#0D2215] border border-[#04BF55]/35 text-[#12DB69] hover:border-[#12DB69] w-fit cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -537,18 +565,24 @@ export function OrganizationEnrollmentPanel({
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="inline-flex items-center gap-2 text-[11px] font-mono text-[#EBF5EE] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoConnectOnAccept}
-                  onChange={(e) => setAutoConnectOnAccept(e.target.checked)}
-                  className="accent-[#04BF55]"
-                />
-                Connect automatically as soon as target device Accepts request
-              </label>
+              {isSuperAdmin ? (
+                <label className="inline-flex items-center gap-2 text-[11px] font-mono text-[#EBF5EE] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoConnectOnAccept}
+                    onChange={(e) => setAutoConnectOnAccept(e.target.checked)}
+                    className="accent-[#04BF55]"
+                  />
+                  Connect automatically as soon as target device Accepts request
+                </label>
+              ) : (
+                <span className="text-[11px] font-mono text-[#FDE047]">
+                  Super Admin acceptance is required before connecting.
+                </span>
+              )}
               <button
                 type="submit"
-                disabled={!canOperate || busy}
+                disabled={!canSendRequest || busy}
                 className="px-3.5 py-1.5 rounded bg-[#04A84B] hover:bg-[#05C257] disabled:opacity-50 text-[#FFFFFF] font-semibold cursor-pointer"
               >
                 Send Connection Request &amp; Pairing Code
@@ -679,27 +713,31 @@ export function OrganizationEnrollmentPanel({
                       <span className="text-[#12DB69] font-bold">{enr.userConsented ? 'GRANTED' : 'NO'}</span>
                     </div>
                   </div>
-                  {isAdmin && (
+                  {isSuperAdmin ? (
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleApproveEnrollment(enr)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#04A84B] text-[#FFFFFF] font-semibold cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        Approve &amp; Register
+                        Accept &amp; Approve
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleRejectEnrollment(enr)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FF5252]/20 border border-[#FF5252]/40 text-[#FF8A8A]"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FF5252]/20 border border-[#FF5252]/40 text-[#FF8A8A] cursor-pointer"
                       >
                         <XCircle className="w-3.5 h-3.5" />
                         Reject
                       </button>
                     </div>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded bg-[#FACC15]/15 border border-[#FACC15]/40 text-[#FDE047] font-mono text-[10px]">
+                      Super Admin Accept Required
+                    </span>
                   )}
                 </div>
               ))}
@@ -793,7 +831,7 @@ export function OrganizationEnrollmentPanel({
                       ))}
                     </td>
                     <td className="py-2 px-3 text-right space-x-1.5 whitespace-nowrap">
-                      {canOperate && dev.isAuthorized !== false && (
+                      {canScan && dev.isAuthorized !== false && (
                         <button
                           type="button"
                           disabled={busy}
@@ -805,7 +843,7 @@ export function OrganizationEnrollmentPanel({
                           Scan Now
                         </button>
                       )}
-                      {canOperate && dev.heartbeatState === 'ONLINE' && (
+                      {canScan && dev.heartbeatState === 'ONLINE' && (
                         <button
                           type="button"
                           onClick={() => void handleRequestDeviceScan(dev)}
@@ -816,7 +854,7 @@ export function OrganizationEnrollmentPanel({
                           Ask Scan
                         </button>
                       )}
-                      {isAdmin && (
+                      {isSuperAdmin && (
                         <button
                           type="button"
                           onClick={() => {
@@ -830,7 +868,7 @@ export function OrganizationEnrollmentPanel({
                           Perms
                         </button>
                       )}
-                      {isAdmin && dev.isAuthorized !== false && (
+                      {isSuperAdmin && dev.isAuthorized !== false && (
                         <button
                           type="button"
                           disabled={busy}
@@ -840,6 +878,18 @@ export function OrganizationEnrollmentPanel({
                         >
                           <ShieldOff className="w-3 h-3" />
                           Revoke
+                        </button>
+                      )}
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRemoveDeviceRow(dev)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#FF5252]/25 border border-[#FF5252]/50 text-[#FF8A8A] hover:bg-[#FF5252]/40 cursor-pointer"
+                          title="Permanently remove device from fleet"
+                        >
+                          <XCircle className="w-3 h-3" />
+                          Remove
                         </button>
                       )}
                       <button
@@ -917,7 +967,7 @@ export function OrganizationEnrollmentPanel({
                   <div className="text-[#FFFFFF] font-semibold">{perm.targetHostname || perm.targetIp} ({perm.targetIp})</div>
                   <div className="text-[10px] text-[#8EB89C]">Scope: {perm.requestedScope.join(', ')} · Status: <span className={perm.status === 'ALLOWED' ? 'text-[#12DB69] font-bold' : perm.status === 'DENIED' ? 'text-[#FF8A8A]' : 'text-[#FDE047]'}>{perm.status}</span></div>
                 </div>
-                {canOperate && perm.status === 'ALLOWED' && (
+                {canScan && perm.status === 'ALLOWED' && (
                   <button
                     type="button"
                     disabled={busy}
