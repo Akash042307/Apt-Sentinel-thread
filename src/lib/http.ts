@@ -46,6 +46,34 @@ export function clearJwtToken(): void {
   }
 }
 
+let unauthorizedRefresher: (() => Promise<boolean>) | null = null;
+let refreshInFlight: Promise<boolean> | null = null;
+
+export function registerUnauthorizedRefresher(fn: (() => Promise<boolean>) | null): void {
+  unauthorizedRefresher = fn;
+}
+
+export async function refreshAuthSessionOnce(): Promise<boolean> {
+  if (!unauthorizedRefresher) return false;
+  if (!refreshInFlight) {
+    refreshInFlight = unauthorizedRefresher()
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+function shouldAttemptAuthRefresh(path: string): boolean {
+  const clean = path.toLowerCase();
+  if (clean.includes('/api/auth/')) return false;
+  if (clean.includes('/api/health')) return false;
+  if (clean.includes('/api/endpoints/pairing/')) return false;
+  if (clean.includes('/api/endpoints/enroll')) return false;
+  return Boolean(unauthorizedRefresher);
+}
+
 export interface ApiErrorShape {
   code?: string;
   message?: string;
@@ -121,29 +149,46 @@ export async function safeFetchJson<T = unknown>(
   path: string,
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
-  const { timeoutMs = 45000, ...fetchInit } = init;
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const { timeoutMs = 75000, ...fetchInit } = init;
 
-  const headers = new Headers(fetchInit.headers);
-  if (typeof fetchInit.body === 'string' && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (!headers.has('X-Requested-With')) {
-    headers.set('X-Requested-With', 'XMLHttpRequest');
-  }
-  const token = getJwtToken();
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
+  const executeOnce = async (): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const headers = new Headers(fetchInit.headers);
+    if (typeof fetchInit.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (!headers.has('X-Requested-With')) {
+      headers.set('X-Requested-With', 'XMLHttpRequest');
+    }
+    const token = getJwtToken();
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    try {
+      return await fetch(buildApiUrl(path), {
+        ...fetchInit,
+        credentials: 'include',
+        headers,
+        signal: fetchInit.signal || controller.signal,
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
 
   try {
-    const response = await fetch(buildApiUrl(path), {
-      ...fetchInit,
-      credentials: 'include',
-      headers,
-      signal: fetchInit.signal || controller.signal,
-    });
+    if (!getJwtToken() && shouldAttemptAuthRefresh(path)) {
+      await refreshAuthSessionOnce();
+    }
+    let response = await executeOnce();
+    if (response.status === 401 && shouldAttemptAuthRefresh(path)) {
+      clearJwtToken();
+      const refreshed = await refreshAuthSessionOnce();
+      if (refreshed) {
+        response = await executeOnce();
+      }
+    }
     return await parseApiResponse<T>(response);
   } catch (err) {
     if (err instanceof ApiRequestError) throw err;
@@ -151,7 +196,5 @@ export async function safeFetchJson<T = unknown>(
       throw new ApiRequestError('Request timed out waiting for backend.', 408, 'TIMEOUT');
     }
     throw new ApiRequestError('Backend unavailable. Verify FastAPI server is running.', 0, 'NETWORK_ERROR');
-  } finally {
-    window.clearTimeout(timer);
   }
 }

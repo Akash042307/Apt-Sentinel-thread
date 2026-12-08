@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -9,14 +9,10 @@ import {
   Loader2,
   Mail,
   Network,
-  Phone,
   Plug,
   ShieldCheck,
-  Smartphone,
   User,
 } from 'lucide-react';
-import type { ConfirmationResult, RecaptchaVerifier } from 'firebase/auth';
-import { createPhoneRecaptcha, formatFirebaseAuthError } from '../lib/firebaseAuth.ts';
 import { FIREBASE_CONFIG } from '../lib/firebase.ts';
 import { TechText } from './TechText.tsx';
 import MagicBento, {
@@ -40,9 +36,6 @@ interface LoginScreenProps {
     password: string;
   }) => Promise<void>;
   onGoogleSignIn: () => Promise<void>;
-  onSendPhoneOtp: (phoneNumber: string, verifier: RecaptchaVerifier) => Promise<ConfirmationResult>;
-  onVerifyPhoneOtp: (confirmation: ConfirmationResult, otpCode: string) => Promise<void>;
-  onOpenPairDevice?: () => void;
   authLoading: boolean;
   error: string | null;
   onClearFeedback: () => void;
@@ -69,7 +62,7 @@ const FOCUS_HIGHLIGHTS: Record<string, { title: string; summary: string }> = {
   rbac: {
     title: 'Firebase Auth, Cloud Firestore & Governed Containment',
     summary:
-      'Secures operator access with Firebase Email/Password, Google Sign-In, Phone OTP, Cloud Firestore rules, and role-scoped SOC governance.',
+      'Secures operator access with Firebase Login, Sign Up, Google Sign-In, Cloud Firestore rules, and role-scoped SOC governance.',
   },
 };
 
@@ -77,9 +70,6 @@ export function LoginScreen({
   onLogin,
   onRegister,
   onGoogleSignIn,
-  onSendPhoneOtp,
-  onVerifyPhoneOtp,
-  onOpenPairDevice,
   authLoading,
   error,
   onClearFeedback,
@@ -87,54 +77,25 @@ export function LoginScreen({
   const [selectedFocus, setSelectedFocus] = useState<keyof typeof FOCUS_HIGHLIGHTS | null>(null);
   const [guardrails, setGuardrails] = useState({ rbac: true, audit: true });
 
-  const [mode, setMode] = useState<'login' | 'register' | 'phone'>('login');
+  const [mode, setMode] = useState<'login' | 'register'>('login');
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  // Phone Auth state
-  const [phoneNumber, setPhoneNumber] = useState('+91');
-  const [otpCode, setOtpCode] = useState('');
-  const [confirmationResult, setConfirmationResult] = useState<ConfirmationResult | null>(null);
-  const [phoneBusy, setPhoneBusy] = useState(false);
-  const [phoneInfo, setPhoneInfo] = useState<string | null>(null);
-  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
-
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const activeError = validationError || error;
-  const isBusy = authLoading || phoneBusy;
-
-  useEffect(() => {
-    return () => {
-      try {
-        recaptchaRef.current?.clear();
-      } catch {
-        // ignore cleanup error
-      }
-      recaptchaRef.current = null;
-    };
-  }, []);
+  const isBusy = authLoading;
 
   const resetFeedback = () => {
     setValidationError(null);
-    setPhoneInfo(null);
     onClearFeedback();
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     resetFeedback();
-
-    if (mode === 'phone') {
-      if (!confirmationResult) {
-        await handleSendOtp();
-      } else {
-        await handleVerifyOtp();
-      }
-      return;
-    }
 
     const cleanEmail = email.trim();
     if (!cleanEmail) {
@@ -158,7 +119,7 @@ export function LoginScreen({
       return;
     }
     if (!EMAIL_REGEX.test(cleanEmail)) {
-      setValidationError('Please enter a valid email address for registration.');
+      setValidationError('Please enter a valid email address for Sign Up.');
       return;
     }
     if (password.length < 8) {
@@ -171,50 +132,6 @@ export function LoginScreen({
       full_name: cleanName,
       password,
     });
-  };
-
-  const handleSendOtp = async () => {
-    resetFeedback();
-    if (!phoneNumber.trim() || phoneNumber.trim().length < 8) {
-      setValidationError('Enter a valid phone number with country code (e.g. +919876543210).');
-      return;
-    }
-    setPhoneBusy(true);
-    try {
-      if (recaptchaRef.current) {
-        try {
-          recaptchaRef.current.clear();
-        } catch {
-          // ignore
-        }
-        recaptchaRef.current = null;
-      }
-      const verifier = createPhoneRecaptcha('firebase-recaptcha-container');
-      recaptchaRef.current = verifier;
-      const result = await onSendPhoneOtp(phoneNumber, verifier);
-      setConfirmationResult(result);
-      setPhoneInfo('SMS OTP sent. Enter the 6-digit verification code below.');
-    } catch (err) {
-      setValidationError(formatFirebaseAuthError(err));
-    } finally {
-      setPhoneBusy(false);
-    }
-  };
-
-  const handleVerifyOtp = async () => {
-    resetFeedback();
-    if (!confirmationResult) {
-      setValidationError('Please request an SMS OTP code first.');
-      return;
-    }
-    setPhoneBusy(true);
-    try {
-      await onVerifyPhoneOtp(confirmationResult, otpCode);
-    } catch (err) {
-      setValidationError(formatFirebaseAuthError(err));
-    } finally {
-      setPhoneBusy(false);
-    }
   };
 
   const landingBentoItems: MagicBentoItem[] = [
@@ -461,23 +378,17 @@ export function LoginScreen({
                   <span>Firebase Auth &amp; Cloud Firestore</span>
                 </div>
                 <h2 className="text-lg font-bold text-[#FFFFFF] tracking-tight">
-                  {mode === 'login'
-                    ? 'Sign In to APT Sentinel'
-                    : mode === 'register'
-                      ? 'Register SOC Operator'
-                      : 'Phone OTP Sign In'}
+                  {mode === 'login' ? 'Sign In to APT Sentinel' : 'Create Operator Account'}
                 </h2>
                 <p className="text-xs text-[#8EB89C] leading-relaxed">
                   {mode === 'login'
-                    ? 'Sign in with Email/Password, Google, or Phone OTP to sync with Cloud Firestore.'
-                    : mode === 'register'
-                      ? 'Create a Firebase Auth operator account with encrypted Cloud Firestore profile sync.'
-                      : 'Verify your mobile number via Firebase SMS OTP & reCAPTCHA.'}
+                    ? 'Sign in with Email/Password or Google to launch the SOC & FastAPI backend console.'
+                    : 'Create a Firebase Auth operator account synced with Cloud Firestore and FastAPI.'}
                 </p>
               </div>
 
-              {/* Auth Mode Switcher: Sign In / Register / Phone OTP */}
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-md bg-[#040B06] border border-[#04BF55]/25">
+              {/* Auth Mode Switcher: Login / Sign Up */}
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-md bg-[#040B06] border border-[#04BF55]/25">
                 <button
                   type="button"
                   onClick={() => {
@@ -488,7 +399,7 @@ export function LoginScreen({
                     mode === 'login' ? 'bg-[#04A84B] text-[#FFFFFF]' : 'text-[#8EB89C] hover:text-[#FFFFFF]'
                   }`}
                 >
-                  Email Login
+                  Login
                 </button>
                 <button
                   type="button"
@@ -500,20 +411,7 @@ export function LoginScreen({
                     mode === 'register' ? 'bg-[#04A84B] text-[#FFFFFF]' : 'text-[#8EB89C] hover:text-[#FFFFFF]'
                   }`}
                 >
-                  Register
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('phone');
-                    resetFeedback();
-                  }}
-                  className={`py-1.5 text-xs font-semibold rounded transition-colors inline-flex items-center justify-center gap-1 ${
-                    mode === 'phone' ? 'bg-[#04A84B] text-[#FFFFFF]' : 'text-[#8EB89C] hover:text-[#FFFFFF]'
-                  }`}
-                >
-                  <Smartphone className="w-3 h-3" />
-                  <span>Phone OTP</span>
+                  Sign Up
                 </button>
               </div>
 
@@ -527,146 +425,21 @@ export function LoginScreen({
                 </div>
               )}
 
-              {phoneInfo && (
-                <div className="p-3 rounded-lg bg-[#04BF55]/15 border border-[#04BF55]/45 text-[#12DB69] text-xs leading-relaxed flex items-start gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{phoneInfo}</span>
-                </div>
-              )}
-
               <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
-                {mode === 'phone' ? (
+                {mode === 'register' && (
                   <>
                     <div className="space-y-1">
-                      <label htmlFor="operator-phone" className="block text-xs font-semibold text-[#EBF5EE]">
-                        Mobile Number (with country code)
+                      <label htmlFor="operator-fullname" className="block text-xs font-semibold text-[#EBF5EE]">
+                        Full Name
                       </label>
                       <div className="relative">
-                        <Phone className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <User className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          id="operator-phone"
-                          type="tel"
-                          value={phoneNumber}
-                          onChange={(e) => setPhoneNumber(e.target.value)}
-                          placeholder="+919876543210"
-                          disabled={isBusy || Boolean(confirmationResult)}
-                          className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
-                        />
-                      </div>
-                    </div>
-
-                    {confirmationResult && (
-                      <div className="space-y-1">
-                        <label htmlFor="operator-otp" className="block text-xs font-semibold text-[#EBF5EE]">
-                          6-Digit SMS Verification Code
-                        </label>
-                        <div className="relative">
-                          <KeyRound className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            id="operator-otp"
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={6}
-                            value={otpCode}
-                            onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                            placeholder="123456"
-                            disabled={isBusy}
-                            className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs tracking-widest text-[#FFFFFF] placeholder-[#8EB89C]/60"
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={isBusy}
-                      className="cyber-gradient-btn cyber-btn-tactile w-full py-2.5 px-4 rounded-md text-xs font-bold text-[#FFFFFF] transition-colors flex items-center justify-center gap-2 shadow-sm disabled:opacity-60"
-                    >
-                      {isBusy ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Smartphone className="w-4 h-4" />
-                      )}
-                      <span>
-                        {isBusy
-                          ? confirmationResult
-                            ? 'Verifying OTP...'
-                            : 'Sending SMS...'
-                          : confirmationResult
-                            ? 'Verify OTP & Launch Console'
-                            : 'Send SMS Verification Code'}
-                      </span>
-                    </button>
-
-                    {confirmationResult && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          setConfirmationResult(null);
-                          setOtpCode('');
-                          setPhoneInfo(null);
-                        }}
-                        className="w-full py-1.5 text-[11px] font-semibold text-[#12DB69] hover:text-[#FFFFFF] underline"
-                      >
-                        Change phone number or resend OTP
-                      </button>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {mode === 'register' && (
-                      <>
-                        <div className="space-y-1">
-                          <label htmlFor="operator-fullname" className="block text-xs font-semibold text-[#EBF5EE]">
-                            Full Name
-                          </label>
-                          <div className="relative">
-                            <User className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                            <input
-                              id="operator-fullname"
-                              type="text"
-                              value={displayName}
-                              onChange={(e) => setDisplayName(e.target.value)}
-                              placeholder="Alex Rivera"
-                              disabled={isBusy}
-                              className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="space-y-1">
-                          <label htmlFor="operator-username" className="block text-xs font-semibold text-[#EBF5EE]">
-                            SOC Handle (Optional)
-                          </label>
-                          <div className="relative">
-                            <User className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                            <input
-                              id="operator-username"
-                              type="text"
-                              value={username}
-                              onChange={(e) => setUsername(e.target.value)}
-                              placeholder="soc_analyst"
-                              disabled={isBusy}
-                              className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
-                            />
-                          </div>
-                        </div>
-                      </>
-                    )}
-
-                    <div className="space-y-1">
-                      <label htmlFor="operator-email" className="block text-xs font-semibold text-[#EBF5EE]">
-                        Email Address
-                      </label>
-                      <div className="relative">
-                        <Mail className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          id="operator-email"
-                          type="email"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="analyst@aptsentinel.com"
+                          id="operator-fullname"
+                          type="text"
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder="Alex Rivera"
                           disabled={isBusy}
                           className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
                         />
@@ -674,50 +447,86 @@ export function LoginScreen({
                     </div>
 
                     <div className="space-y-1">
-                      <label htmlFor="operator-password" className="block text-xs font-semibold text-[#EBF5EE]">
-                        Password
+                      <label htmlFor="operator-username" className="block text-xs font-semibold text-[#EBF5EE]">
+                        SOC Handle (Optional)
                       </label>
                       <div className="relative">
-                        <KeyRound className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <User className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          id="operator-password"
-                          type="password"
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter password'}
+                          id="operator-username"
+                          type="text"
+                          value={username}
+                          onChange={(e) => setUsername(e.target.value)}
+                          placeholder="soc_analyst"
                           disabled={isBusy}
                           className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
                         />
                       </div>
                     </div>
-
-                    <button
-                      type="submit"
-                      disabled={isBusy}
-                      className="cyber-gradient-btn cyber-btn-tactile w-full py-2.5 px-4 rounded-md text-xs font-bold text-[#FFFFFF] transition-colors flex items-center justify-center gap-2 shadow-sm disabled:opacity-60"
-                    >
-                      {isBusy ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <ArrowRight className="w-4 h-4" />
-                      )}
-                      <span>
-                        {isBusy
-                          ? 'Authenticating...'
-                          : mode === 'login'
-                            ? 'Sign In with Email'
-                            : 'Create Firebase Account'}
-                      </span>
-                    </button>
                   </>
                 )}
+
+                <div className="space-y-1">
+                  <label htmlFor="operator-email" className="block text-xs font-semibold text-[#EBF5EE]">
+                    Email Address
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="operator-email"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="analyst@aptsentinel.com"
+                      disabled={isBusy}
+                      className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="operator-password" className="block text-xs font-semibold text-[#EBF5EE]">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-3.5 h-3.5 text-[#8EB89C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="operator-password"
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter password'}
+                      disabled={isBusy}
+                      className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0D2215] border border-[#04BF55]/25 focus:border-[#04BF55] focus:outline-none text-xs text-[#FFFFFF] placeholder-[#8EB89C]/60"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isBusy}
+                  className="cyber-gradient-btn cyber-btn-tactile w-full py-2.5 px-4 rounded-md text-xs font-bold text-[#FFFFFF] transition-colors flex items-center justify-center gap-2 shadow-sm disabled:opacity-60"
+                >
+                  {isBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ArrowRight className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isBusy
+                      ? 'Authenticating...'
+                      : mode === 'login'
+                        ? 'Login'
+                        : 'Sign Up'}
+                  </span>
+                </button>
               </form>
 
               {/* Google Sign-In */}
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-[#04BF55]/20" />
                 <span className="shrink mx-3 text-[10px] font-semibold uppercase tracking-wider text-[#8EB89C]">
-                  Or SSO Provider
+                  Or
                 </span>
                 <div className="flex-grow border-t border-[#04BF55]/20" />
               </div>
@@ -749,26 +558,12 @@ export function LoginScreen({
                     d="M21.2 12.2c0-.6-.1-1.2-.2-1.8H12v3.9h5.5c-.3 1.4-1.1 2.4-2.1 3.1l3 2.5c1.8-1.6 2.8-4.1 2.8-7.7z"
                   />
                 </svg>
-                <span>Continue with Google Sign-In</span>
+                <span>Continue with Google</span>
               </button>
-
-              {/* Invisible reCAPTCHA container required by Firebase Phone Auth */}
-              <div id="firebase-recaptcha-container" />
-
-              {onOpenPairDevice && (
-                <button
-                  type="button"
-                  onClick={onOpenPairDevice}
-                  className="w-full py-2 px-3 rounded-md bg-[#06110A] hover:bg-[#0D2215] border border-[#04BF55]/35 text-xs font-mono text-[#12DB69] flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  Connecting a Target Device? Enter Pairing Code / Accept Request
-                </button>
-              )}
 
               <div className="pt-2 border-t border-[#04BF55]/15 text-[11px] text-[#8EB89C] space-y-1 leading-relaxed">
                 <div>
-                  • Firebase Auth: Email/Password, Google Sign-In &amp; Phone SMS OTP (`{FIREBASE_CONFIG.projectId}`).
+                  • Firebase Auth: Login, Sign Up &amp; Google Sign-In (`{FIREBASE_CONFIG.projectId}`).
                 </div>
                 <div>
                   • Cloud Firestore real-time database + FastAPI SOC detection engine (`{FIREBASE_CONFIG.appId}`).

@@ -1,5 +1,12 @@
 import axios from 'axios';
-import { API_BASE_URL, clearJwtToken, getJwtToken, JWT_STORAGE_KEY, setJwtToken } from '../lib/http.ts';
+import {
+  API_BASE_URL,
+  clearJwtToken,
+  getJwtToken,
+  JWT_STORAGE_KEY,
+  refreshAuthSessionOnce,
+  setJwtToken,
+} from '../lib/http.ts';
 import type { SocUser } from '../types/soc.ts';
 
 export { JWT_STORAGE_KEY };
@@ -18,7 +25,7 @@ export function clearStoredToken(): void {
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 45000,
+  timeout: 75000,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -36,9 +43,22 @@ api.interceptors.request.use((config) => {
 
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
+    const reqConfig = error?.config as (Record<string, unknown> & { url?: string; _retriedAuth?: boolean; headers?: Record<string, string> }) | undefined;
+    const reqUrl = String(reqConfig?.url || '').toLowerCase();
     if (error?.response?.status === 401) {
       clearStoredToken();
+      if (reqConfig && !reqConfig._retriedAuth && !reqUrl.includes('/api/auth/')) {
+        reqConfig._retriedAuth = true;
+        const refreshed = await refreshAuthSessionOnce();
+        if (refreshed) {
+          const freshToken = getStoredToken();
+          if (freshToken) {
+            reqConfig.headers = { ...(reqConfig.headers || {}), Authorization: `Bearer ${freshToken}` };
+          }
+          return api(reqConfig);
+        }
+      }
     }
     const errData = error?.response?.data;
     const msg =
@@ -110,7 +130,7 @@ export async function exchangeFirebaseToken(
       display_name: options?.display_name,
       phone_number: options?.phone_number,
     },
-    { timeout: 35000 },
+    { timeout: 75000 },
   );
   setStoredToken(data.access_token);
   return data;

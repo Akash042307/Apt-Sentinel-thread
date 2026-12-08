@@ -26,6 +26,7 @@ from ..models.entities import (
     ThreatIoc,
     User,
 )
+from .devices import find_device_by_identifier, purge_device_record
 from ..services.audit_service import record_audit_log
 from ..services.threat_intel_service import analyze_indicator, persist_scanner_alert_if_risky
 from ..services.detection_service import (
@@ -533,10 +534,10 @@ def soc_upsert_endpoint(
 def soc_update_endpoint_status(
     endpoint_id: str,
     payload: Dict[str, Any],
-    _current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    _current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    dev = db.query(Device).filter(Device.device_uid == endpoint_id).first()
+    dev = find_device_by_identifier(db, endpoint_id)
     if not dev:
         raise HTTPException(status_code=404, detail="Endpoint not found.")
     if "status" in payload:
@@ -548,13 +549,14 @@ def soc_update_endpoint_status(
 @router.delete("/api/soc/endpoints/{endpoint_id}")
 def soc_delete_endpoint(
     endpoint_id: str,
-    _current_user: User = Depends(require_roles("Super Administrator", "Security Administrator")),
+    _current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    dev = db.query(Device).filter(Device.device_uid == endpoint_id).first()
+    dev = find_device_by_identifier(db, endpoint_id)
     if dev:
-        db.delete(dev)
+        purge_device_record(db, dev)
         db.commit()
+        db.expire_all()
     return {"ok": True}
 
 

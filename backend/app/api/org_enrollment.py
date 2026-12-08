@@ -1203,6 +1203,7 @@ def get_organization_fleet_summary(
                 "consentStatus": getattr(dev, "consent_status", "GRANTED") or "GRANTED",
                 "monitoringPermissions": getattr(dev, "monitoring_permissions", None) or dict(DEFAULT_MONITORING_PERMISSIONS),
                 "isAuthorized": bool(dev.is_authorized),
+                "status": dev.status,
                 "heartbeatState": hb_state,
                 "lastHeartbeatSecondsAgo": secs_ago,
                 "cpuUsage": round(dev.cpu_usage or 0.0, 1),

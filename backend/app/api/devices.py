@@ -323,17 +323,61 @@ def register_device(
     }
 
 
+def find_device_by_identifier(db: Session, device_id: str) -> Optional[Device]:
+    """Resolve a Device by device_uid, numeric id, or hostname."""
+    clean = (device_id or "").strip()
+    if not clean:
+        return None
+    device = db.query(Device).filter(Device.device_uid == clean).first()
+    if not device and clean.isdigit():
+        device = db.query(Device).filter(Device.id == int(clean)).first()
+    if not device:
+        device = db.query(Device).filter(Device.hostname == clean).first()
+    return device
+
+
+def purge_device_record(db: Session, device: Device) -> None:
+    """Safely detach or delete all dependent rows before deleting a Device across SQLite and PostgreSQL."""
+    uid = device.device_uid
+    dev_pk = device.id
+
+    db.query(EndpointHeartbeat).filter(
+        (EndpointHeartbeat.device_id == dev_pk) | (EndpointHeartbeat.endpoint_uid == uid)
+    ).delete(synchronize_session=False)
+    db.query(SystemMetric).filter(SystemMetric.device_id == dev_pk).delete(synchronize_session=False)
+    db.query(SecurityAlert).filter(SecurityAlert.device_id == dev_pk).update(
+        {SecurityAlert.device_id: None}, synchronize_session=False
+    )
+    db.query(Detection).filter(Detection.device_id == dev_pk).update(
+        {Detection.device_id: None}, synchronize_session=False
+    )
+    db.query(NetworkEvent).filter(NetworkEvent.device_id == dev_pk).update(
+        {NetworkEvent.device_id: None}, synchronize_session=False
+    )
+    db.query(MlPrediction).filter(MlPrediction.device_id == dev_pk).update(
+        {MlPrediction.device_id: None}, synchronize_session=False
+    )
+    db.query(TelemetryRecord).filter(TelemetryRecord.device_id == dev_pk).update(
+        {TelemetryRecord.device_id: None}, synchronize_session=False
+    )
+    db.query(DeviceEnrollmentRequest).filter(DeviceEnrollmentRequest.approved_endpoint_uid == uid).update(
+        {DeviceEnrollmentRequest.approved_endpoint_uid: None}, synchronize_session=False
+    )
+    db.query(FirewallAction).filter(FirewallAction.endpoint_uid == uid).delete(synchronize_session=False)
+    db.query(SecurityScanJob).filter(SecurityScanJob.endpoint_uid == uid).delete(synchronize_session=False)
+    db.query(EndpointPermissionRequest).filter(EndpointPermissionRequest.endpoint_uid == uid).delete(
+        synchronize_session=False
+    )
+    db.query(Device).filter(Device.id == dev_pk).delete(synchronize_session=False)
+
+
 @router.get("/{device_id}")
 def get_device(
     device_id: str,
     _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    device = None
-    if device_id.isdigit():
-        device = db.query(Device).filter(Device.id == int(device_id)).first()
-    if not device:
-        device = db.query(Device).filter(Device.device_uid == device_id).first()
+    device = find_device_by_identifier(db, device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found.")
 
@@ -385,9 +429,7 @@ async def update_device_status(
     current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    device = db.query(Device).filter(Device.device_uid == device_id).first()
-    if not device and device_id.isdigit():
-        device = db.query(Device).filter(Device.id == int(device_id)).first()
+    device = find_device_by_identifier(db, device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found.")
 
@@ -433,9 +475,7 @@ def update_device_metadata(
     current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    device = db.query(Device).filter(Device.device_uid == device_id).first()
-    if not device and device_id.isdigit():
-        device = db.query(Device).filter(Device.id == int(device_id)).first()
+    device = find_device_by_identifier(db, device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found.")
 
@@ -473,33 +513,16 @@ async def delete_device(
     current_user: User = Depends(require_roles("Super Administrator", "Security Administrator", "Company Owner", "CEO", "IT Manager")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    device = db.query(Device).filter(Device.device_uid == device_id).first()
-    if not device and device_id.isdigit():
-        device = db.query(Device).filter(Device.id == int(device_id)).first()
+    device = find_device_by_identifier(db, device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found.")
 
     uid = device.device_uid
     host = device.hostname
-    dev_pk = device.id
 
-    # Cleanly detach or remove child rows so FK constraints never fail on SQLite/PostgreSQL
-    db.query(EndpointHeartbeat).filter((EndpointHeartbeat.device_id == dev_pk) | (EndpointHeartbeat.endpoint_uid == uid)).delete(synchronize_session=False)
-    db.query(SystemMetric).filter(SystemMetric.device_id == dev_pk).delete(synchronize_session=False)
-    db.query(SecurityAlert).filter(SecurityAlert.device_id == dev_pk).update({SecurityAlert.device_id: None}, synchronize_session=False)
-    db.query(Detection).filter(Detection.device_id == dev_pk).update({Detection.device_id: None}, synchronize_session=False)
-    db.query(NetworkEvent).filter(NetworkEvent.device_id == dev_pk).update({NetworkEvent.device_id: None}, synchronize_session=False)
-    db.query(MlPrediction).filter(MlPrediction.device_id == dev_pk).update({MlPrediction.device_id: None}, synchronize_session=False)
-    db.query(TelemetryRecord).filter(TelemetryRecord.device_id == dev_pk).update({TelemetryRecord.device_id: None}, synchronize_session=False)
-    db.query(DeviceEnrollmentRequest).filter(DeviceEnrollmentRequest.approved_endpoint_uid == uid).update(
-        {DeviceEnrollmentRequest.approved_endpoint_uid: None}, synchronize_session=False
-    )
-    db.query(FirewallAction).filter(FirewallAction.endpoint_uid == uid).delete(synchronize_session=False)
-    db.query(SecurityScanJob).filter(SecurityScanJob.endpoint_uid == uid).delete(synchronize_session=False)
-    db.query(EndpointPermissionRequest).filter(EndpointPermissionRequest.endpoint_uid == uid).delete(synchronize_session=False)
-
-    db.delete(device)
+    purge_device_record(db, device)
     db.commit()
+    db.expire_all()
 
     record_audit_log(
         db,

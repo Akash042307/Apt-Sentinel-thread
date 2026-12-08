@@ -2,15 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Menu } from 'lucide-react';
 import {
   onAuthStateChanged,
-  type ConfirmationResult,
-  type RecaptchaVerifier,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { clearApiTokens, safeFetchJson } from './lib/apiClient.ts';
-import { API_BASE_URL, buildApiUrl, getBackendOrigin, getWsBaseUrl } from './lib/http.ts';
+import { ApiRequestError, clearApiTokens, registerUnauthorizedRefresher, safeFetchJson } from './lib/apiClient.ts';
+import {
+  API_BASE_URL,
+  buildApiUrl,
+  getBackendOrigin,
+  getWsBaseUrl,
+  refreshAuthSessionOnce,
+} from './lib/http.ts';
 import { firebaseAuth } from './lib/firebase.ts';
 import {
-  completeFirebasePhoneSignIn,
   consumeFirebaseRedirectResult,
   firebaseUserToSocUser,
   formatFirebaseAuthError,
@@ -18,7 +21,6 @@ import {
   signInWithFirebaseEmail,
   signInWithFirebaseGoogle,
   signOutFirebase,
-  startFirebasePhoneSignIn,
 } from './lib/firebaseAuth.ts';
 import {
   api,
@@ -190,8 +192,12 @@ function SocWorkspace() {
   const [srvDetections, setSrvDetections] = useState<DetectionRecord[]>([]);
   const [srvInvestigations, setSrvInvestigations] = useState<AptInvestigationRecord[]>([]);
   const [fleetRefreshNonce, setFleetRefreshNonce] = useState(0);
+  const [wsAuthNonce, setWsAuthNonce] = useState(0);
+  const removedEndpointIdsRef = useRef<Set<string>>(new Set());
 
-  const endpoints = mergeById(srvEndpoints, fsEndpoints, 150);
+  const endpoints = mergeById(srvEndpoints, fsEndpoints, 150).filter(
+    (ep) => !removedEndpointIdsRef.current.has(ep.id),
+  );
   const events = mergeById(srvEvents, fsEvents, 200);
   const detections = mergeById(srvDetections, fsDetections, 200);
   const investigations = mergeById(srvInvestigations, fsInvestigations, 80);
@@ -391,6 +397,62 @@ function SocWorkspace() {
     };
   }, [finalizeFirebaseUser]);
 
+  // Register automatic 401/missing-JWT Firebase token refresher & keep backend warm
+  useEffect(() => {
+    registerUnauthorizedRefresher(async () => {
+      const fbUser = firebaseAuth.currentUser;
+      if (!fbUser) return false;
+      try {
+        const idToken = await fbUser.getIdToken(true);
+        await exchangeFirebaseToken(idToken, {
+          display_name: fbUser.displayName || undefined,
+          phone_number: fbUser.phoneNumber || undefined,
+        });
+        setWsAuthNonce((n) => n + 1);
+        return Boolean(getStoredToken());
+      } catch {
+        return false;
+      }
+    });
+
+    const keepWarmTimer = window.setInterval(() => {
+      void fetch(buildApiUrl('/api/health')).catch(() => undefined);
+    }, 240000);
+
+    return () => {
+      registerUnauthorizedRefresher(null);
+      window.clearInterval(keepWarmTimer);
+    };
+  }, []);
+
+  // Ensure Firebase-authenticated operator also obtains a FastAPI JWT if cold-start delayed login exchange
+  useEffect(() => {
+    if (!currentUser || getStoredToken()) return;
+    const fbUser = firebaseAuth.currentUser;
+    if (!fbUser) return;
+    let cancelled = false;
+    void fbUser
+      .getIdToken(true)
+      .then((idToken) =>
+        exchangeFirebaseToken(idToken, {
+          display_name: fbUser.displayName || undefined,
+          phone_number: fbUser.phoneNumber || undefined,
+        }),
+      )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.user) {
+          setCurrentUser((prev) => (prev ? { ...prev, role: res.user.role || prev.role } : prev));
+        }
+        setWsAuthNonce((n) => n + 1);
+        setBannerError((prev) => (prev && prev.includes('Backend') ? null : prev));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid]);
+
   const persistedIdsRef = useRef<Set<string>>(new Set());
 
   // Firestore real-time subscriptions once authenticated
@@ -496,7 +558,9 @@ function SocWorkspace() {
         if (currentUser.role !== 'Read-Only Viewer') {
           void (async () => {
             for (const ep of eps) {
-              await upsertEndpoint({ ...ep, createdBy: currentUser.uid }).catch(() => undefined);
+              if (!removedEndpointIdsRef.current.has(ep.id)) {
+                await upsertEndpoint({ ...ep, createdBy: currentUser.uid }).catch(() => undefined);
+              }
             }
             await persistBackendResultsRef.current({ events: evs, detections: dets });
             for (const entry of invEntries) {
@@ -642,9 +706,13 @@ function SocWorkspace() {
       setWsStatus('disconnected');
       return;
     }
-    const wsBase = getWsBaseUrl();
     const token = getStoredToken();
-    const wsUrl = `${wsBase}/ws/monitoring${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    if (!token) {
+      setWsStatus('connecting');
+      return;
+    }
+    const wsBase = getWsBaseUrl();
+    const wsUrl = `${wsBase}/ws/monitoring?token=${encodeURIComponent(token)}`;
     let socket: WebSocket | null = null;
     let reconnectTimer: number | undefined;
     let heartbeatTimer: number | undefined;
@@ -669,8 +737,19 @@ function SocWorkspace() {
       socket.onclose = (ev) => {
         if (heartbeatTimer) window.clearInterval(heartbeatTimer);
         if (ev.code === 1008) {
-          setWsStatus('disconnected');
           clearApiTokens();
+          if (firebaseAuth.currentUser) {
+            setWsStatus('reconnecting');
+            void refreshAuthSessionOnce().then((ok) => {
+              if (ok && !closed) {
+                setWsAuthNonce((n) => n + 1);
+              } else if (!closed) {
+                setWsStatus('disconnected');
+              }
+            });
+            return;
+          }
+          setWsStatus('disconnected');
           window.localStorage.removeItem(OPERATOR_STORAGE_KEY);
           setAuthError('Session expired or invalid. Please sign in again.');
           setCurrentUser(null);
@@ -740,9 +819,11 @@ function SocWorkspace() {
             parsed.type === 'endpoint_heartbeat'
           ) {
             const ep = parsed.payload as EndpointRecord;
-            setSrvEndpoints((prev) => [ep, ...prev.filter((x) => x.id !== ep.id && x.hostname !== ep.hostname)]);
-            if (currentUser.role !== 'Read-Only Viewer') {
-              void upsertEndpoint({ ...ep, createdBy: currentUser.uid }).catch(() => undefined);
+            if (!removedEndpointIdsRef.current.has(ep.id)) {
+              setSrvEndpoints((prev) => [ep, ...prev.filter((x) => x.id !== ep.id && x.hostname !== ep.hostname)]);
+              if (currentUser.role !== 'Read-Only Viewer') {
+                void upsertEndpoint({ ...ep, createdBy: currentUser.uid }).catch(() => undefined);
+              }
             }
           } else if (parsed.type === 'endpoint_status_changed') {
             const tr = parsed.payload as { endpoint_id?: string; new_status?: EndpointRecord['status']; heartbeat_state?: EndpointRecord['heartbeatState'] };
@@ -794,7 +875,7 @@ function SocWorkspace() {
       socket?.close();
       setWsStatus('disconnected');
     };
-  }, [currentUser?.uid, currentUser?.role]);
+  }, [currentUser?.uid, currentUser?.role, wsAuthNonce]);
 
   const applyLocalAuthSession = (user: SocUser) => {
     window.localStorage.setItem(
@@ -884,27 +965,6 @@ function SocWorkspace() {
     setAuthError(null);
     try {
       const fbUser = await signInWithFirebaseGoogle();
-      await finalizeFirebaseUser(fbUser);
-    } catch (err) {
-      setAuthError(formatFirebaseAuthError(err));
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleSendPhoneOtp = async (
-    phoneNumber: string,
-    verifier: RecaptchaVerifier,
-  ): Promise<ConfirmationResult> => {
-    setAuthError(null);
-    return startFirebasePhoneSignIn(phoneNumber, verifier);
-  };
-
-  const handleVerifyPhoneOtp = async (confirmation: ConfirmationResult, otpCode: string) => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const fbUser = await completeFirebasePhoneSignIn(confirmation, otpCode);
       await finalizeFirebaseUser(fbUser);
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err));
@@ -1298,9 +1358,6 @@ function SocWorkspace() {
         onLogin={handleLogin}
         onRegister={handleRegister}
         onGoogleSignIn={handleGoogleSignIn}
-        onSendPhoneOtp={handleSendPhoneOtp}
-        onVerifyPhoneOtp={handleVerifyPhoneOtp}
-        onOpenPairDevice={() => setPairCodeRoute('')}
         authLoading={authLoading}
         error={authError}
         onClearFeedback={() => setAuthError(null)}
@@ -1559,11 +1616,21 @@ function SocWorkspace() {
               onScanRuntimeHost={handleScanRuntimeHost}
               onSyncWazuhAgents={handleSyncWazuhAgents}
               onChangeEndpointStatus={async (epId, status) => {
-                await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}/status`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ status }),
-                });
+                try {
+                  await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}/status`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ status }),
+                  });
+                } catch (err) {
+                  const isFirestoreOnly =
+                    err instanceof ApiRequestError &&
+                    err.status === 404 &&
+                    fsEndpoints.some((ep) => ep.id === epId);
+                  if (!isFirestoreOnly) {
+                    throw err;
+                  }
+                }
                 await updateEndpointStatus(epId, status).catch(() => undefined);
                 const nextHbState: EndpointRecord['heartbeatState'] =
                   status === 'isolated' ? 'ISOLATED' : status === 'disabled' || status === 'offline' ? 'OFFLINE' : status === 'stale' ? 'STALE' : 'ONLINE';
@@ -1576,7 +1643,15 @@ function SocWorkspace() {
                 await refreshFleetData();
               }}
               onRemoveEndpoint={async (epId) => {
-                await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}`, { method: 'DELETE' });
+                removedEndpointIdsRef.current.add(epId);
+                try {
+                  await safeFetchJson(`/api/devices/${encodeURIComponent(epId)}`, { method: 'DELETE' });
+                } catch (err) {
+                  if (!(err instanceof ApiRequestError && err.status === 404)) {
+                    removedEndpointIdsRef.current.delete(epId);
+                    throw err;
+                  }
+                }
                 await deleteEndpoint(epId).catch(() => undefined);
                 setSrvEndpoints((prev) => prev.filter((ep) => ep.id !== epId));
                 setFsEndpoints((prev) => prev.filter((ep) => ep.id !== epId));

@@ -15,4 +15,4 @@ services:
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: CORS_ORIGINS
-        value: https://akash042307.github.io,http://localhost:5173
+        value: https://apt-sentinel-thread.vercel.app,https://akash042307.github.io,http://localhost:5173

@@ -149,7 +149,7 @@ export function EndpointsView({
     return () => {
       cancelled = true;
     };
-  }, [selected?.id, events.length, detections.length]);
+  }, [selected?.id, selected?.status, selected?.heartbeatState, refreshNonce, events.length, detections.length]);
 
   useEffect(() => {
     let cancelled = false;
@@ -330,6 +330,8 @@ NET START WazuhSvc`;
         userRole={userRole}
         refreshNonce={refreshNonce}
         onRefreshFleet={onRefreshFleet}
+        onChangeEndpointStatus={onChangeEndpointStatus}
+        onRemoveEndpoint={onRemoveEndpoint}
         onSelectEndpoint={(epId) => setSelectedId(epId)}
       />
 

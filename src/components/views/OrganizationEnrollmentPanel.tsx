@@ -15,9 +15,10 @@ import {
   Sliders,
   XCircle,
 } from 'lucide-react';
-import { safeFetchJson } from '../../lib/apiClient.ts';
+import { ApiRequestError, safeFetchJson } from '../../lib/apiClient.ts';
 import { getBackendOrigin } from '../../lib/http.ts';
-import type { UserRole } from '../../types/soc.ts';
+import { deleteEndpoint } from '../../lib/socStore.ts';
+import type { EndpointRecord, UserRole } from '../../types/soc.ts';
 
 interface EnrollmentRequestItem {
   enrollmentUid: string;
@@ -64,6 +65,7 @@ interface OrgDeviceRow {
   consentStatus?: string;
   monitoringPermissions?: Record<string, boolean>;
   isAuthorized?: boolean;
+  status?: string;
   heartbeatState: string;
   lastHeartbeatSecondsAgo?: number | null;
   cpuUsage: number;
@@ -121,11 +123,15 @@ export function OrganizationEnrollmentPanel({
   userRole,
   onSelectEndpoint,
   onRefreshFleet,
+  onChangeEndpointStatus,
+  onRemoveEndpoint,
   refreshNonce = 0,
 }: {
   userRole: UserRole;
   onSelectEndpoint: (endpointId: string) => void;
   onRefreshFleet?: () => Promise<void> | void;
+  onChangeEndpointStatus?: (endpointId: string, status: EndpointRecord['status']) => Promise<void>;
+  onRemoveEndpoint?: (endpointId: string) => Promise<void>;
   refreshNonce?: number;
 }) {
   const isSuperAdmin = ['Super Administrator', 'Company Owner', 'Security Administrator', 'CEO', 'IT Manager'].includes(userRole);
@@ -390,12 +396,51 @@ export function OrganizationEnrollmentPanel({
     }
   };
 
+  const handleIsolateToggleRow = async (dev: OrgDeviceRow) => {
+    if (!isSuperAdmin) return;
+    setBusy(true);
+    setError(null);
+    const isIso = dev.status === 'isolated' || dev.heartbeatState === 'ISOLATED';
+    const nextStatus: EndpointRecord['status'] = isIso ? 'active' : 'isolated';
+    try {
+      if (onChangeEndpointStatus) {
+        await onChangeEndpointStatus(dev.endpointId, nextStatus);
+      } else {
+        await safeFetchJson(`/api/devices/${encodeURIComponent(dev.endpointId)}/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: nextStatus }),
+        });
+      }
+      setNotice(
+        `${dev.hostname} is now ${nextStatus === 'isolated' ? 'ISOLATED (network contained)' : 'ACTIVE (restored)'}.`,
+      );
+      await loadOrgData();
+      await onRefreshFleet?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update isolation status.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRemoveDeviceRow = async (dev: OrgDeviceRow) => {
     if (!isSuperAdmin) return;
     setBusy(true);
     setError(null);
     try {
-      await safeFetchJson(`/api/devices/${encodeURIComponent(dev.endpointId)}`, { method: 'DELETE' });
+      if (onRemoveEndpoint) {
+        await onRemoveEndpoint(dev.endpointId);
+      } else {
+        try {
+          await safeFetchJson(`/api/devices/${encodeURIComponent(dev.endpointId)}`, { method: 'DELETE' });
+        } catch (err) {
+          if (!(err instanceof ApiRequestError && err.status === 404)) {
+            throw err;
+          }
+        }
+        await deleteEndpoint(dev.endpointId).catch(() => undefined);
+      }
       if (selectedDeviceInfo?.endpointId === dev.endpointId) setSelectedDeviceInfo(null);
       setNotice(`Removed device ${dev.hostname} (${dev.endpointId}) from fleet.`);
       await loadOrgData();
@@ -915,6 +960,26 @@ export function OrganizationEnrollmentPanel({
                         >
                           <Sliders className="w-3 h-3" />
                           Perms
+                        </button>
+                      )}
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleIsolateToggleRow(dev)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded border cursor-pointer ${
+                            dev.status === 'isolated' || dev.heartbeatState === 'ISOLATED'
+                              ? 'bg-[#04A84B]/20 border-[#04BF55]/50 text-[#12DB69] hover:bg-[#04A84B] hover:text-[#FFFFFF]'
+                              : 'bg-[#DC2626]/20 border-[#DC2626]/50 text-[#FF8A8A] hover:bg-[#DC2626] hover:text-[#FFFFFF]'
+                          }`}
+                          title={
+                            dev.status === 'isolated' || dev.heartbeatState === 'ISOLATED'
+                              ? 'Restore host network access'
+                              : 'Isolate compromised host'
+                          }
+                        >
+                          <ShieldOff className="w-3 h-3" />
+                          {dev.status === 'isolated' || dev.heartbeatState === 'ISOLATED' ? 'Restore' : 'Isolate'}
                         </button>
                       )}
                       {isSuperAdmin && dev.isAuthorized !== false && (
